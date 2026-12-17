@@ -1,0 +1,60 @@
+{
+  "name": "dsh-gemini-web-edge-provider",
+  "version": "2.0.0",
+  "type": "module",
+  "description": "Google Gemini Web LLM provider for DeepSeek Harness: registers 4 Hydrogen, Auto, 4 Neon, and 4 Carbon (Ultra Deep Think) over zero-browser BG3 WebChannel streaming with client tool calling, automatic Chromium cookie renewal, and post-turn GzXR5e chat cleanup.",
+  "license": "MIT",
+  "author": "wanghaidong161925-cmd",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wanghaidong161925-cmd/dsh-gemini-web-edge-provider.git"
+  },
+  "homepage": "https://github.com/wanghaidong161925-cmd/dsh-gemini-web-edge-provider#readme",
+  "bugs": {
+    "url": "https://github.com/wanghaidong161925-cmd/dsh-gemini-web-edge-provider/issues"
+  },
+  "icon": "icon.svg",
+  "main": "./index.js",
+  "bin": {
+    "dsh-gemini-web-login": "./scripts/start-gemini-edge.mjs"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "scripts",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node ./test/selftest.mjs",
+    "login": "node ./scripts/start-gemini-edge.mjs --login",
+    "status": "node ./scripts/start-gemini-edge.mjs --status"
+  },
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "gemini",
+    "llm",
+    "model-provider"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": "^0.2.2-alpha.1 || ^0.2.3-alpha.1 || ^0.3.0-alpha.1"
+  }
+}
