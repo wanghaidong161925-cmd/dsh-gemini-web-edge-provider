@@ -41,6 +41,31 @@ export const DEFAULT_STAGGER_MS = Number.isFinite(Number(process.env.GEMINI_EDGE
   ? Math.max(0, Number(process.env.GEMINI_EDGE_STAGGER_MS))
   : 1_200;
 
+// Anti-abuse rate-shaping defaults for zero-browser BG3 direct transport:
+// Caps simultaneous streams to 2 (main turn + background title generation) while
+// serializing session handshakes with a 1.4s–2.2s human-like jittered gap so bursty
+// subagent fan-outs queue smoothly instead of hammering Google's anti-automation gates.
+export const DEFAULT_BG3_MAX_CONCURRENCY = Math.max(
+  1,
+  Math.min(4, Number(process.env.GEMINI_EDGE_BG3_MAX_CONCURRENCY) || 2),
+);
+export const DEFAULT_BG3_STAGGER_MS = Number.isFinite(Number(process.env.GEMINI_EDGE_BG3_STAGGER_MS))
+  ? Math.max(0, Number(process.env.GEMINI_EDGE_BG3_STAGGER_MS))
+  : 1_400;
+export const DEFAULT_BG3_STAGGER_JITTER_MS = Number.isFinite(Number(process.env.GEMINI_EDGE_BG3_JITTER_MS))
+  ? Math.max(0, Number(process.env.GEMINI_EDGE_BG3_JITTER_MS))
+  : 800;
+
+export function computeJitteredStaggerMs(
+  baseMs = DEFAULT_BG3_STAGGER_MS,
+  jitterMs = DEFAULT_BG3_STAGGER_JITTER_MS,
+) {
+  const base = Number.isFinite(Number(baseMs)) ? Math.max(0, Number(baseMs)) : 0;
+  if (base <= 0) return 0;
+  const jitter = Number.isFinite(Number(jitterMs)) ? Math.max(0, Number(jitterMs)) : 0;
+  return Math.round(base + Math.random() * jitter);
+}
+
 // Preserve in-process queues, waiters, cooldowns and reentrancy state across HMR reloads.
 const LOCK_GLOBAL_KEY = Symbol.for('dsh.gemini-web-edge.lock.v2');
 const lockState = (globalThis[LOCK_GLOBAL_KEY] ??= {

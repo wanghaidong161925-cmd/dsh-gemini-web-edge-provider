@@ -248,6 +248,7 @@ async function runGuidedLogin({ profile, autoClose = true, url }) {
 
       const page = new CdpPage(pageTarget.webSocketDebuggerUrl);
       let jar = null;
+      let browserProfile = null;
       try {
         await page.command('Network.enable', {}, { timeoutMs: 2500 });
         const { cookies } = await page.command(
@@ -262,6 +263,23 @@ async function runGuidedLogin({ profile, autoClose = true, url }) {
           }
           if (map['__Secure-1PSID'] && (map.SAPISID || map['__Secure-3PAPISID'])) {
             jar = map;
+            browserProfile = await page
+              .evaluate(
+                `(() => {
+                  const uad = navigator.userAgentData;
+                  const brands = Array.isArray(uad?.brands)
+                    ? uad.brands.map(b => '"' + String(b.brand).replace(/"/g, '') + '";v="' + String(b.version).replace(/"/g, '') + '"').join(', ')
+                    : '';
+                  return {
+                    userAgent: navigator.userAgent || '',
+                    secChUa: brands,
+                    secChUaMobile: uad?.mobile ? '?1' : '?0',
+                    secChUaPlatform: uad?.platform ? '"' + String(uad.platform).replace(/"/g, '') + '"' : '',
+                  };
+                })()`,
+                { timeoutMs: 2000 },
+              )
+              .catch(() => null);
           }
         }
       } finally {
@@ -270,7 +288,7 @@ async function runGuidedLogin({ profile, autoClose = true, url }) {
 
       if (jar && !synced) {
         try {
-          const session = await syncBg3WithCookies(directory, jar);
+          const session = await syncBg3WithCookies(directory, jar, undefined, { browserProfile });
           synced = true;
           const models = (session.availableModels || []).map(m => m.title || m.modeCategoryEnum).join(', ');
           console.log(
@@ -328,7 +346,8 @@ export async function runEdgeCli(argv = process.argv.slice(2)) {
   const directory = edgeProfileDir(profile);
 
   if (args.has('--status')) {
-    const { BG3_SESSION_FILE, ensureBg3Session, resolveSystemProxy } = await import('./gemini-bg3.mjs');
+    const { BG3_SESSION_FILE, ensureBg3Session, resolveSystemProxy, resolveBrowserFingerprint } =
+      await import('./gemini-bg3.mjs');
     let browser = 'not found';
     try { browser = findBrowser(); } catch (e) { browser = `none (${e.message})`; }
     const proxy = resolveSystemProxy();
@@ -337,9 +356,11 @@ export async function runEdgeCli(argv = process.argv.slice(2)) {
     console.log(`Proxy   : ${proxy ? `${proxy.host}:${proxy.port}` : 'direct (none detected)'}`);
     try {
       const session = await ensureBg3Session(directory);
+      const fp = resolveBrowserFingerprint(session.browserProfile);
       const models = (session.availableModels || [])
         .map(m => `${m.title || m.id} [${m.modeCategoryEnum || m.modeCategoryNum}]`)
         .join(', ');
+      console.log(`Client  : ${fp.secChUa} (${fp.secChUaPlatform})`);
       console.log(`Session : authenticated${session.wiz?.email ? ` (${session.wiz.email})` : ''}`);
       console.log(`Agent   : ${session.wiz?.agentSupported ? 'FEATURE_MODE_REMY enabled' : 'chat only'}`);
       console.log(`Models  : ${models || 'default categories'}`);

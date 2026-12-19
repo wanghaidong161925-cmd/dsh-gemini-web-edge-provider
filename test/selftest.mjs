@@ -11,6 +11,8 @@ import {
   withUiDispatchLock,
   listActiveLeasedTargets,
   hasActiveTurns,
+  DEFAULT_BG3_MAX_CONCURRENCY,
+  computeJitteredStaggerMs,
 } from '../scripts/gemini-lock.mjs';
 import { truncate } from '../scripts/gemini-output.mjs';
 import { isTransientPageText, loadSelectors } from '../scripts/gemini-web.mjs';
@@ -24,6 +26,11 @@ import {
   parseWebChannelFrames,
   extractBg3EventSnapshot,
   resolveBg3ModelAndFeature,
+  normalizeBrowserUserAgent,
+  resolveBrowserFingerprint,
+  computeSecFetchSite,
+  buildBrowserHeaders,
+  scheduleConversationDelete,
 } from '../scripts/gemini-bg3.mjs';
 import {
   renderTools,
@@ -713,6 +720,79 @@ await test('adapter v2.0.0: Carbon Ultra badge, hasTools forwarded, dynamic logi
   assert.ok(edgeProfileDir('/tmp/custom-gemini-profile').endsWith('custom-gemini-profile'));
   const browser = findBrowser();
   assert.equal(fs.existsSync(browser), true);
+});
+
+await test('v2.0.1 anti-risk hardening: UA/Sec-CH-UA alignment, BG3 concurrency/jitter, and GzXR5e delete throttle', async () => {
+  // 1. Headless UA stripping + Edge Client Hints alignment
+  const stripped = normalizeBrowserUserAgent(
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36 HeadlessEdg/159.0.0.0',
+  );
+  assert.equal(stripped.includes('Headless'), false);
+  assert.equal(stripped.includes('Chrome/159.0.0.0'), true);
+  assert.equal(stripped.includes('Edg/159.0.0.0'), true);
+
+  const fp = resolveBrowserFingerprint({ userAgent: stripped, secChUa: '"HeadlessChrome";v="159"' });
+  assert.match(fp.secChUa, /^"Microsoft Edge";v="159", "Chromium";v="159"/);
+  assert.equal(fp.secChUaPlatform, '"Windows"');
+  assert.equal(fp.secChUaMobile, '?0');
+
+  // 2. Sec-Fetch-Site & Client Hints headers across navigate, same-origin RPC, and same-site WebChannel
+  assert.equal(computeSecFetchSite('https://gemini.google.com', 'https://gemini.google.com/_/BardChatUi/data/batchexecute'), 'same-origin');
+  assert.equal(computeSecFetchSite('https://gemini.google.com', 'https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream'), 'same-site');
+  assert.equal(computeSecFetchSite('https://gemini.google.com', 'https://example.org/foo'), 'cross-site');
+
+  const navHeaders = buildBrowserHeaders('https://gemini.google.com/agent', {
+    browserProfile: fp,
+    fetchMode: 'navigate',
+  });
+  assert.equal(navHeaders['Sec-Fetch-Site'], 'none');
+  assert.equal(navHeaders['Sec-Fetch-Mode'], 'navigate');
+  assert.equal(navHeaders['Sec-Fetch-Dest'], 'document');
+  assert.equal(navHeaders['Sec-CH-UA'], fp.secChUa);
+
+  const streamHeaders = buildBrowserHeaders('https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream', {
+    browserProfile: fp,
+    fetchMode: 'cors',
+    referer: 'https://gemini.google.com/agent',
+    locale: 'zh-CN',
+  });
+  assert.equal(streamHeaders['Sec-Fetch-Site'], 'same-site');
+  assert.equal(streamHeaders['Sec-Fetch-Mode'], 'cors');
+  assert.equal(streamHeaders['Sec-Fetch-Dest'], 'empty');
+  assert.equal(streamHeaders['Accept-Language'], 'zh-CN,zh;q=0.9,en;q=0.8');
+
+  // 3. BG3 concurrency cap & jitter bounds
+  assert.equal(DEFAULT_BG3_MAX_CONCURRENCY, 2);
+  assert.equal(computeJitteredStaggerMs(0, 800), 0);
+  for (let i = 0; i < 20; i++) {
+    const j = computeJitteredStaggerMs(1400, 800);
+    assert.ok(j >= 1400 && j <= 2200, `jitter out of range: ${j}`);
+  }
+
+  // 4. GzXR5e delete queue deduplication, spacing, and 429 rate-limit backoff
+  const fakeSession = { cookies: { '__Secure-1PSID': 'x' }, wiz: { snlm0e: 'at_tok' } };
+  const deletedLog = [];
+  const execOk = async cid => {
+    deletedLog.push({ cid, at: Date.now() });
+    return { ok: true, status: 200 };
+  };
+  scheduleConversationDelete('c_dup1', fakeSession, { delayMs: 25, minIntervalMs: 45, jitterMs: 0, executor: execOk });
+  scheduleConversationDelete('c_dup1', fakeSession, { delayMs: 25, minIntervalMs: 45, jitterMs: 0, executor: execOk });
+  scheduleConversationDelete('c_second', fakeSession, { delayMs: 25, minIntervalMs: 45, jitterMs: 0, executor: execOk });
+  await new Promise(r => setTimeout(r, 220));
+  assert.deepEqual(deletedLog.map(x => x.cid), ['c_dup1', 'c_second']);
+  assert.ok(deletedLog[1].at - deletedLog[0].at >= 35, 'second delete must respect minIntervalMs spacing');
+
+  // Verify 429 backoff clears remaining queued deletions instead of hammering batchexecute
+  const rateLimitCalls = [];
+  const exec429 = async cid => {
+    rateLimitCalls.push(cid);
+    return { ok: false, status: 429 };
+  };
+  scheduleConversationDelete('c_rl_1', fakeSession, { delayMs: 15, minIntervalMs: 20, jitterMs: 0, executor: exec429 });
+  scheduleConversationDelete('c_rl_2', fakeSession, { delayMs: 15, minIntervalMs: 20, jitterMs: 0, executor: exec429 });
+  await new Promise(r => setTimeout(r, 120));
+  assert.deepEqual(rateLimitCalls, ['c_rl_1']);
 });
 
 console.log(`=== ALL ${passed} SELF-TESTS PASSED ===`);

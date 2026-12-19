@@ -21,8 +21,16 @@ import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import tls from 'node:tls';
-import { edgeProfileDir, loginCommandHint } from './start-gemini-edge.mjs';
-import { withProfileLock } from './gemini-lock.mjs';
+import { edgeProfileDir, findBrowser, loginCommandHint } from './start-gemini-edge.mjs';
+import {
+  acquireTurnSlot,
+  withProfileLock,
+  withUiDispatchLock,
+  DEFAULT_BG3_MAX_CONCURRENCY,
+  DEFAULT_BG3_STAGGER_MS,
+  DEFAULT_BG3_STAGGER_JITTER_MS,
+  computeJitteredStaggerMs,
+} from './gemini-lock.mjs';
 
 export const BG3_SESSION_FILE = '.gemini-edge-bg3-session.json';
 
@@ -33,12 +41,16 @@ const DEFAULT_BL = 'boq_gemini-web-uiserver_20261120.16_p0';
 const DEFAULT_GQL_SIGNATURE = '2//jkyLeqbh5nmFyM/1TSaWdaQv9jYNtCq858xN60Xi+M=';
 const DEFAULT_GQL_OPERATION = 'graphqlSubscriptionChatTransportSubscription';
 const CLIENT_CAPABILITIES_IDS = [4, 33, 22, 6, 16, 19, 20, 38];
-const USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36';
 
 const WIZ_SYNC_TTL_MS = 45 * 60_000;
 const PROXY_CACHE_TTL_MS = 30_000;
 const MAX_WEBCHANNEL_RECONNECTS = 12;
+export const DEFAULT_DELETE_DELAY_MS = Number.isFinite(Number(process.env.GEMINI_EDGE_DELETE_DELAY_MS))
+  ? Math.max(0, Number(process.env.GEMINI_EDGE_DELETE_DELAY_MS))
+  : 4_500;
+export const DEFAULT_DELETE_INTERVAL_MS = Number.isFinite(Number(process.env.GEMINI_EDGE_DELETE_INTERVAL_MS))
+  ? Math.max(0, Number(process.env.GEMINI_EDGE_DELETE_INTERVAL_MS))
+  : 3_000;
 
 const TERMINAL_PHASES = new Set([
   'COMPLETED',
@@ -105,13 +117,221 @@ const BG3_GLOBAL_KEY = Symbol.for('dsh.gemini-web-edge.bg3.v1');
 const bg3Runtime = (globalThis[BG3_GLOBAL_KEY] ??= {
   proxyCache: { checkedAt: 0, proxy: null },
   syncInFlight: new Map(), // profileDir -> Promise<session>
+  detectedBrowserFp: null,
+  deleteQueue: new Map(), // conversationId -> { conversationId, session, minIntervalMs, jitterMs }
+  deleteTimer: null,
+  deleteDraining: false,
+  lastDeleteAt: 0,
 });
+bg3Runtime.deleteQueue ??= new Map();
+bg3Runtime.deleteTimer ??= null;
+bg3Runtime.deleteDraining ??= false;
+bg3Runtime.lastDeleteAt ??= 0;
 
 function makeCodedError(message, code, extra = {}) {
   const err = new Error(message);
   if (code) err.code = code;
   Object.assign(err, extra);
   return err;
+}
+
+// ============================================================================
+// 0. Browser Fingerprint & Sec-CH-UA / Sec-Fetch Header Alignment
+// ============================================================================
+
+export function normalizeBrowserUserAgent(ua) {
+  return String(ua || '')
+    .replace(/\bHeadlessChrome\//gi, 'Chrome/')
+    .replace(/\bHeadlessEdg\//gi, 'Edg/')
+    .trim();
+}
+
+function compareDotVersionsDesc(a, b) {
+  const pa = a.split('.').map(Number);
+  const pb = b.split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pb[i] || 0) - (pa[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function detectBrowserVersionFromPath(browserPath) {
+  if (!browserPath) return '';
+  try {
+    const dir = path.dirname(browserPath);
+    const subdirs = fs
+      .readdirSync(dir)
+      .filter(name => /^\d+\.\d+\.\d+\.\d+$/.test(name))
+      .sort(compareDotVersionsDesc);
+    if (subdirs.length > 0) return subdirs[0];
+  } catch { /* ignore */ }
+  if (process.platform === 'darwin') {
+    try {
+      const plist = fs.readFileSync(path.resolve(path.dirname(browserPath), '..', 'Info.plist'), 'utf8');
+      const m = plist.match(/<key>CFBundleShortVersionString<\/key>\s*<string>(\d+\.\d+\.\d+\.\d+)<\/string>/);
+      if (m?.[1]) return m[1];
+    } catch { /* ignore */ }
+  }
+  return '';
+}
+
+function platformTokens(platform = process.platform) {
+  if (platform === 'darwin') {
+    return { uaOs: 'Macintosh; Intel Mac OS X 10_15_7', chPlatform: '"macOS"' };
+  }
+  if (platform === 'linux') {
+    return { uaOs: 'X11; Linux x86_64', chPlatform: '"Linux"' };
+  }
+  return { uaOs: 'Windows NT 10.0; Win64; x64', chPlatform: '"Windows"' };
+}
+
+export function detectInstalledBrowserFingerprint(explicitBrowserPath = '') {
+  if (!explicitBrowserPath && bg3Runtime.detectedBrowserFp) {
+    return bg3Runtime.detectedBrowserFp;
+  }
+  let browserPath = explicitBrowserPath;
+  if (!browserPath) {
+    try { browserPath = findBrowser(); } catch { browserPath = ''; }
+  }
+  const lower = String(browserPath || '').toLowerCase();
+  const isEdge = /msedge|microsoft edge/.test(lower);
+  const isBrave = /brave/.test(lower);
+  const isPlainChromium = !isEdge && !isBrave && /chromium/.test(lower);
+  const fullVer = detectBrowserVersionFromPath(browserPath);
+  const major = fullVer.split('.')[0] || '146';
+  const { uaOs, chPlatform } = platformTokens();
+
+  const uaSuffix = isEdge ? ` Edg/${major}.0.0.0` : '';
+  const userAgent =
+    `Mozilla/5.0 (${uaOs}) AppleWebKit/537.36 (KHTML, like Gecko) ` +
+    `Chrome/${major}.0.0.0 Safari/537.36${uaSuffix}`;
+
+  let primaryBrand = 'Google Chrome';
+  if (isEdge) primaryBrand = 'Microsoft Edge';
+  else if (isBrave) primaryBrand = 'Brave';
+  else if (isPlainChromium) primaryBrand = 'Chromium';
+
+  const secChUa =
+    primaryBrand === 'Chromium'
+      ? `"Chromium";v="${major}", "Not-A.Brand";v="24"`
+      : `"${primaryBrand}";v="${major}", "Chromium";v="${major}", "Not-A.Brand";v="24"`;
+
+  const fp = {
+    userAgent,
+    secChUa,
+    secChUaMobile: '?0',
+    secChUaPlatform: chPlatform,
+  };
+  if (!explicitBrowserPath) bg3Runtime.detectedBrowserFp = fp;
+  return fp;
+}
+
+export function resolveBrowserFingerprint(browserProfile = null) {
+  const fallback = detectInstalledBrowserFingerprint();
+  const rawUa = normalizeBrowserUserAgent(browserProfile?.userAgent);
+  if (!rawUa) return fallback;
+
+  const edgMajor = rawUa.match(/\bEdg\/(\d+)/)?.[1] || '';
+  const chromeMajor = rawUa.match(/\bChrome\/(\d+)/)?.[1] || '';
+  let secChUa = String(browserProfile?.secChUa || '').trim();
+  if (!secChUa || /Headless/i.test(secChUa)) {
+    if (edgMajor) {
+      const cm = chromeMajor || edgMajor;
+      secChUa = `"Microsoft Edge";v="${edgMajor}", "Chromium";v="${cm}", "Not-A.Brand";v="24"`;
+    } else if (chromeMajor) {
+      secChUa = `"Google Chrome";v="${chromeMajor}", "Chromium";v="${chromeMajor}", "Not-A.Brand";v="24"`;
+    } else {
+      secChUa = fallback.secChUa;
+    }
+  }
+
+  let secChUaPlatform = String(browserProfile?.secChUaPlatform || '').trim();
+  if (!secChUaPlatform) {
+    if (/Windows/i.test(rawUa)) secChUaPlatform = '"Windows"';
+    else if (/Macintosh|Mac OS X/i.test(rawUa)) secChUaPlatform = '"macOS"';
+    else if (/Linux/i.test(rawUa)) secChUaPlatform = '"Linux"';
+    else secChUaPlatform = fallback.secChUaPlatform;
+  } else if (!secChUaPlatform.startsWith('"')) {
+    secChUaPlatform = `"${secChUaPlatform.replace(/"/g, '')}"`;
+  }
+
+  const secChUaMobile = browserProfile?.secChUaMobile === '?1' ? '?1' : '?0';
+  return {
+    userAgent: rawUa,
+    secChUa,
+    secChUaMobile,
+    secChUaPlatform,
+  };
+}
+
+export function computeSecFetchSite(originUrl, targetUrl) {
+  try {
+    const o = new URL(originUrl);
+    const t = new URL(targetUrl);
+    if (o.origin === t.origin) return 'same-origin';
+    if (o.protocol !== t.protocol) return 'cross-site';
+    const oParts = o.hostname.toLowerCase().split('.');
+    const tParts = t.hostname.toLowerCase().split('.');
+    if (
+      oParts.length >= 2 &&
+      tParts.length >= 2 &&
+      oParts.slice(-2).join('.') === tParts.slice(-2).join('.')
+    ) {
+      return 'same-site';
+    }
+    return 'cross-site';
+  } catch {
+    return 'cross-site';
+  }
+}
+
+export function buildBrowserHeaders(
+  targetUrl,
+  {
+    browserProfile = null,
+    fetchMode = 'cors',
+    origin = ORIGIN,
+    referer = `${ORIGIN}/`,
+    locale = 'zh-CN',
+    extra = {},
+  } = {},
+) {
+  const fp = resolveBrowserFingerprint(browserProfile);
+  const langTag = String(locale || 'zh-CN').trim() || 'zh-CN';
+  const acceptLanguage = /^zh/i.test(langTag)
+    ? `${langTag},zh;q=0.9,en;q=0.8`
+    : `${langTag},en;q=0.8`;
+
+  const base = {
+    'User-Agent': fp.userAgent,
+    'Accept-Language': acceptLanguage,
+    'Sec-CH-UA': fp.secChUa,
+    'Sec-CH-UA-Mobile': fp.secChUaMobile,
+    'Sec-CH-UA-Platform': fp.secChUaPlatform,
+  };
+
+  if (fetchMode === 'navigate') {
+    Object.assign(base, {
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Sec-Fetch-Site': 'none',
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Dest': 'document',
+      'Sec-Fetch-User': '?1',
+      'Upgrade-Insecure-Requests': '1',
+    });
+  } else {
+    Object.assign(base, {
+      Accept: '*/*',
+      Origin: origin,
+      Referer: referer,
+      'Sec-Fetch-Site': computeSecFetchSite(origin, targetUrl),
+      'Sec-Fetch-Mode': 'cors',
+      'Sec-Fetch-Dest': 'empty',
+    });
+  }
+
+  return { ...base, ...extra };
 }
 
 // ============================================================================
@@ -317,7 +537,7 @@ export function httpsRequest(
       activeSocket = tlsSocket;
       const reqHeaders = {
         Host: u.host,
-        'User-Agent': USER_AGENT,
+        'User-Agent': resolveBrowserFingerprint().userAgent,
         Connection: 'close',
         ...headers,
       };
@@ -513,6 +733,8 @@ export async function callBatchExecute({
   sourcePath = '/agent',
   timeoutMs = 20_000,
   signal = null,
+  browserProfile = null,
+  locale = 'zh-CN',
 }) {
   const reqid = String((Date.now() % 900_000) + 100_000);
   const qs = new URLSearchParams({
@@ -533,13 +755,18 @@ export async function callBatchExecute({
     method: 'POST',
     timeoutMs,
     signal,
-    headers: {
-      Cookie: cookieHeader,
-      Origin: ORIGIN,
-      Referer: `${ORIGIN}${sourcePath}`,
-      'X-Same-Domain': '1',
-      'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-    },
+    headers: buildBrowserHeaders(url, {
+      browserProfile,
+      fetchMode: 'cors',
+      origin: ORIGIN,
+      referer: `${ORIGIN}${sourcePath}`,
+      locale,
+      extra: {
+        Cookie: cookieHeader,
+        'X-Same-Domain': '1',
+        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+      },
+    }),
     body: form.toString(),
   });
 
@@ -559,12 +786,10 @@ export async function callBatchExecute({
   return { status: res.status, headers: res.headers, entries };
 }
 
-/**
- * Asynchronously delete a temporary BG3 conversation (`c_...`) via `GzXR5e`
- * so Google Gemini Recent Chats stays 100% clean.
- */
-export async function deleteConversationQuietly(conversationId, session) {
-  if (!conversationId || !session?.cookies || !session?.wiz?.snlm0e) return false;
+async function performConversationDeleteRpc(conversationId, session) {
+  if (!conversationId || !session?.cookies || !session?.wiz?.snlm0e) {
+    return { ok: false, status: 0 };
+  }
   try {
     const cookieHeader = formatCookieHeader(session.cookies);
     const { status } = await callBatchExecute({
@@ -577,11 +802,86 @@ export async function deleteConversationQuietly(conversationId, session) {
       rpcPrefix: session.wiz.rpcPrefix || DEFAULT_RPC_PREFIX,
       sourcePath: '/app',
       timeoutMs: 20_000,
+      browserProfile: session.browserProfile,
+      locale: session.wiz.locale || 'zh-CN',
     });
-    return status >= 200 && status < 300;
+    return { ok: status >= 200 && status < 300, status };
   } catch {
-    return false;
+    return { ok: false, status: 0 };
   }
+}
+
+/**
+ * Asynchronously delete a temporary BG3 conversation (`c_...`) via `GzXR5e`
+ * so Google Gemini Recent Chats stays 100% clean.
+ */
+export async function deleteConversationQuietly(conversationId, session) {
+  const { ok } = await performConversationDeleteRpc(conversationId, session);
+  return ok;
+}
+
+function scheduleNextDeleteDrain(waitMs, executor) {
+  if (bg3Runtime.deleteTimer || bg3Runtime.deleteDraining) return;
+  const timer = setTimeout(async () => {
+    bg3Runtime.deleteTimer = null;
+    if (bg3Runtime.deleteDraining) return;
+    const firstEntry = bg3Runtime.deleteQueue.entries().next().value;
+    if (!firstEntry) return;
+    const [cid, item] = firstEntry;
+    bg3Runtime.deleteQueue.delete(cid);
+    bg3Runtime.deleteDraining = true;
+    try {
+      const { status } = await executor(item.conversationId, item.session);
+      bg3Runtime.lastDeleteAt = Date.now();
+      // Back off immediately if Google signals rate-limiting or auth expiry
+      if (status === 429 || status === 401 || status === 403) {
+        bg3Runtime.deleteQueue.clear();
+        return;
+      }
+    } finally {
+      bg3Runtime.deleteDraining = false;
+    }
+    if (bg3Runtime.deleteQueue.size > 0) {
+      const nextItem = bg3Runtime.deleteQueue.values().next().value;
+      const gap = computeJitteredStaggerMs(nextItem.minIntervalMs, nextItem.jitterMs);
+      scheduleNextDeleteDrain(gap, nextItem.executor);
+    }
+  }, Math.max(0, waitMs));
+  timer.unref?.();
+  bg3Runtime.deleteTimer = timer;
+}
+
+/**
+ * Enqueue a `GzXR5e` conversation deletion into a deduplicated, delayed, and
+ * rate-shaped background queue so multi-step tool loops never emit bursty
+ * create-and-instant-delete RPC spikes against `batchexecute`.
+ */
+export function scheduleConversationDelete(
+  conversationId,
+  session,
+  {
+    delayMs = DEFAULT_DELETE_DELAY_MS,
+    minIntervalMs = DEFAULT_DELETE_INTERVAL_MS,
+    jitterMs = 1_200,
+    executor = performConversationDeleteRpc,
+  } = {},
+) {
+  if (!conversationId || !session?.cookies || !session?.wiz?.snlm0e) return false;
+  bg3Runtime.deleteQueue.set(conversationId, {
+    conversationId,
+    session,
+    minIntervalMs: Math.max(0, Number(minIntervalMs) || 0),
+    jitterMs: Math.max(0, Number(jitterMs) || 0),
+    executor,
+  });
+  const initialDelay = computeJitteredStaggerMs(delayMs, jitterMs);
+  const sinceLast = Date.now() - (bg3Runtime.lastDeleteAt || 0);
+  const intervalRemaining =
+    bg3Runtime.lastDeleteAt > 0
+      ? Math.max(0, computeJitteredStaggerMs(minIntervalMs, jitterMs) - sinceLast)
+      : 0;
+  scheduleNextDeleteDrain(Math.max(initialDelay, intervalRemaining), executor);
+  return true;
 }
 
 async function harvestCookiesFromEdgeProfile(profileDir, signal, { rotate = false } = {}) {
@@ -639,7 +939,27 @@ async function harvestCookiesFromEdgeProfile(profileDir, signal, { rotate = fals
             jar[c.name] = c.value;
           }
         }
-        return jar;
+        const rawBp = await page
+          .evaluate(
+            `(() => {
+              const uad = navigator.userAgentData;
+              const brands = Array.isArray(uad?.brands)
+                ? uad.brands
+                    .filter(b => !/Headless/i.test(String(b?.brand || '')))
+                    .map(b => '"' + String(b.brand).replace(/"/g, '') + '";v="' + String(b.version).replace(/"/g, '') + '"')
+                    .join(', ')
+                : '';
+              return {
+                userAgent: navigator.userAgent || '',
+                secChUa: brands,
+                secChUaMobile: uad?.mobile ? '?1' : '?0',
+                secChUaPlatform: uad?.platform ? '"' + String(uad.platform).replace(/"/g, '') + '"' : '',
+              };
+            })()`,
+          )
+          .catch(() => null);
+        const fp = resolveBrowserFingerprint(rawBp);
+        return { cookies: jar, browserProfile: fp };
       } finally {
         page?.close();
         if (tab?.id) await closeTab(edge.endpoint, tab.id);
@@ -650,7 +970,7 @@ async function harvestCookiesFromEdgeProfile(profileDir, signal, { rotate = fals
   );
 }
 
-async function syncWizAndModels(cookiesObj, signal) {
+async function syncWizAndModels(cookiesObj, signal, browserProfile = null) {
   const cookieHeader = formatCookieHeader(cookiesObj);
   let chosenPath = '/agent';
   let agentSupported = true;
@@ -662,7 +982,11 @@ async function syncWizAndModels(cookiesObj, signal) {
       method: 'GET',
       timeoutMs: 25_000,
       signal,
-      headers: { Cookie: cookieHeader, Accept: 'text/html' },
+      headers: buildBrowserHeaders(url, {
+        browserProfile,
+        fetchMode: 'navigate',
+        extra: { Cookie: cookieHeader },
+      }),
     });
     mergeSetCookies(cookiesObj, res.headers['set-cookie']);
 
@@ -688,7 +1012,11 @@ async function syncWizAndModels(cookiesObj, signal) {
         method: 'GET',
         timeoutMs: 25_000,
         signal,
-        headers: { Cookie: formatCookieHeader(cookiesObj), Accept: 'text/html' },
+        headers: buildBrowserHeaders(url, {
+          browserProfile,
+          fetchMode: 'navigate',
+          extra: { Cookie: formatCookieHeader(cookiesObj) },
+        }),
       });
       mergeSetCookies(cookiesObj, res.headers['set-cookie']);
       hops += 1;
@@ -757,6 +1085,8 @@ async function syncWizAndModels(cookiesObj, signal) {
       sourcePath: agentSupported ? '/agent' : '/app',
       timeoutMs: 18_000,
       signal,
+      browserProfile,
+      locale: String(wiz.TuX5cc || 'zh-CN').trim() || 'zh-CN',
     });
     mergeSetCookies(cookiesObj, ot.headers?.['set-cookie']);
     for (const entry of ot.entries) {
@@ -800,12 +1130,14 @@ async function syncWizAndModels(cookiesObj, signal) {
   };
 }
 
-export async function syncBg3WithCookies(profileDir, cookiesObj, signal) {
+export async function syncBg3WithCookies(profileDir, cookiesObj, signal, { browserProfile = null } = {}) {
   const dir = path.resolve(profileDir);
   const cookies = { ...cookiesObj };
-  const synced = await syncWizAndModels(cookies, signal);
+  const normalizedFp = resolveBrowserFingerprint(browserProfile);
+  const synced = await syncWizAndModels(cookies, signal, normalizedFp);
   const session = {
     cookies,
+    browserProfile: normalizedFp,
     ...synced,
     cookiesHarvestedAt: Date.now(),
   };
@@ -821,6 +1153,9 @@ export async function ensureBg3Session(profileDir, signal, { forceRefresh = fals
       cached?.cookies?.['__Secure-1PSID'] &&
       (cached?.cookies?.SAPISID || cached?.cookies?.['__Secure-3PAPISID']);
     if (hasCookies && cached?.wiz?.bl && Date.now() - (cached.syncedAt || 0) < WIZ_SYNC_TTL_MS) {
+      if (!cached.browserProfile) {
+        cached.browserProfile = resolveBrowserFingerprint();
+      }
       return cached;
     }
   }
@@ -834,11 +1169,14 @@ export async function ensureBg3Session(profileDir, signal, { forceRefresh = fals
   const task = (async () => {
     const prev = readSessionDisk(dir);
     let cookies = !forceCdpHarvest && prev?.cookies ? { ...prev.cookies } : null;
+    let browserProfile = resolveBrowserFingerprint(prev?.browserProfile);
     const hasCore =
       cookies?.['__Secure-1PSID'] && (cookies?.SAPISID || cookies?.['__Secure-3PAPISID']);
 
     if (!hasCore) {
-      cookies = await harvestCookiesFromEdgeProfile(dir, signal, { rotate: Boolean(forceCdpHarvest) });
+      const harvested = await harvestCookiesFromEdgeProfile(dir, signal, { rotate: Boolean(forceCdpHarvest) });
+      cookies = harvested?.cookies || null;
+      if (harvested?.browserProfile) browserProfile = harvested.browserProfile;
       if (!cookies?.['__Secure-1PSID']) {
         throw makeCodedError(
           `No signed-in Google cookies found in profile (GEMINI_WEB_AUTH_REQUIRED). Sign in once via: ${loginCommandHint()}`,
@@ -848,9 +1186,10 @@ export async function ensureBg3Session(profileDir, signal, { forceRefresh = fals
     }
 
     try {
-      const synced = await syncWizAndModels(cookies, signal);
+      const synced = await syncWizAndModels(cookies, signal, browserProfile);
       const session = {
         cookies,
+        browserProfile,
         ...synced,
         cookiesHarvestedAt: !hasCore ? Date.now() : (prev?.cookiesHarvestedAt || Date.now()),
       };
@@ -860,11 +1199,14 @@ export async function ensureBg3Session(profileDir, signal, { forceRefresh = fals
       // If cached cookies expired overnight (__Secure-1PSIDTS stale), open headless browser
       // with rotate=true so Google RotateCookies issues a fresh token, then retry syncWizAndModels!
       if (error?.code === 'GEMINI_WEB_AUTH_REQUIRED') {
-        const freshCookies = await harvestCookiesFromEdgeProfile(dir, signal, { rotate: true });
+        const harvested = await harvestCookiesFromEdgeProfile(dir, signal, { rotate: true });
+        const freshCookies = harvested?.cookies || null;
+        if (harvested?.browserProfile) browserProfile = harvested.browserProfile;
         if (freshCookies?.['__Secure-1PSID']) {
-          const synced = await syncWizAndModels(freshCookies, signal);
+          const synced = await syncWizAndModels(freshCookies, signal, browserProfile);
           const session = {
             cookies: freshCookies,
+            browserProfile,
             ...synced,
             cookiesHarvestedAt: Date.now(),
           };
@@ -1269,6 +1611,10 @@ async function executeSingleBg3Stream({
   timeoutMs,
   firstTextTimeoutMs,
   ephemeral,
+  directory,
+  lockWaitMs = 300_000,
+  staggerMs = DEFAULT_BG3_STAGGER_MS,
+  staggerJitterMs = DEFAULT_BG3_STAGGER_JITTER_MS,
   session,
   signal,
   onProgress,
@@ -1366,22 +1712,39 @@ async function executeSingleBg3Stream({
   });
 
   const baseRid = Math.floor(10_000 + Math.random() * 79_999);
+  const refererPath = spec.isAgentChat ? `${ORIGIN}/agent` : `${ORIGIN}/app`;
   onProgress?.({ stage: 'configuring', text: '', thoughtText: '' });
 
-  // Step 1: WebChannel Handshake
-  const hs = await httpsRequest(
-    `${endpoint}?VER=8&RID=${baseRid}&CVER=22&X-HTTP-Session-Id=gsessionid&%24httpHeaders=${encInit}&t=1${authuserQs}`,
+  // Step 1: WebChannel Handshake (serialized with human-like jittered stagger cooldown
+  // across turns & processes so parallel requests never collide in a tight burst).
+  const hsUrl = `${endpoint}?VER=8&RID=${baseRid}&CVER=22&X-HTTP-Session-Id=gsessionid&%24httpHeaders=${encInit}&t=1${authuserQs}`;
+  const hs = await withUiDispatchLock(
+    directory,
+    signal,
+    async guard => {
+      const resp = await httpsRequest(hsUrl, {
+        method: 'POST',
+        timeoutMs: 25_000,
+        signal,
+        headers: buildBrowserHeaders(hsUrl, {
+          browserProfile: session.browserProfile,
+          fetchMode: 'cors',
+          origin: ORIGIN,
+          referer: refererPath,
+          locale,
+          extra: {
+            Cookie: cookieHeader,
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+        }),
+        body: 'count=0',
+      });
+      guard.markDispatched(computeJitteredStaggerMs(staggerMs, staggerJitterMs));
+      return resp;
+    },
     {
-      method: 'POST',
-      timeoutMs: 25_000,
-      signal,
-      headers: {
-        Cookie: cookieHeader,
-        Origin: ORIGIN,
-        Referer: `${ORIGIN}/`,
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: 'count=0',
+      waitMs: lockWaitMs,
+      staggerMs,
     },
   );
   mergeSetCookies(session.cookies, hs.headers['set-cookie']);
@@ -1521,11 +1884,14 @@ async function executeSingleBg3Stream({
         method: 'GET',
         timeoutMs: Math.min(remMs, 120_000),
         signal: streamAbort.signal,
-        headers: {
-          Cookie: cookieHeader,
-          Origin: ORIGIN,
-          Referer: `${ORIGIN}/`,
-        },
+        headers: buildBrowserHeaders(backUrl, {
+          browserProfile: session.browserProfile,
+          fetchMode: 'cors',
+          origin: ORIGIN,
+          referer: refererPath,
+          locale,
+          extra: { Cookie: cookieHeader },
+        }),
         onData: chunk => {
           frameBuf += decoder.decode(chunk, { stream: true });
           const { frames, rest } = parseWebChannelFrames(frameBuf);
@@ -1547,12 +1913,17 @@ async function executeSingleBg3Stream({
           method: 'POST',
           timeoutMs: 25_000,
           signal,
-          headers: {
-            Cookie: cookieHeader,
-            Origin: ORIGIN,
-            Referer: `${ORIGIN}/`,
-            'Content-Type': 'application/x-www-form-urlencoded',
-          },
+          headers: buildBrowserHeaders(fwdUrl, {
+            browserProfile: session.browserProfile,
+            fetchMode: 'cors',
+            origin: ORIGIN,
+            referer: refererPath,
+            locale,
+            extra: {
+              Cookie: cookieHeader,
+              'Content-Type': 'application/x-www-form-urlencoded',
+            },
+          }),
           body: fwdBody,
         });
         if (fwd.status !== 200) {
@@ -1605,18 +1976,26 @@ async function executeSingleBg3Stream({
     signal?.removeEventListener('abort', onParentAbort);
     // Cleanly terminate WebChannel session & silently delete ephemeral conversation (`GzXR5e`)
     // in the background so the caller gets its answer with 0ms teardown latency!
+    const termUrl = `${endpoint}?gsessionid=${gsidQ}&VER=8&SID=${sidQ}&RID=terminate&%24httpHeaders=${encAuth}&t=1${authuserQs}`;
     void httpsRequest(
-      `${endpoint}?gsessionid=${gsidQ}&VER=8&SID=${sidQ}&RID=terminate&%24httpHeaders=${encAuth}&t=1${authuserQs}`,
+      termUrl,
       {
         method: 'POST',
         timeoutMs: 4_000,
-        headers: { Cookie: cookieHeader, Origin: ORIGIN, Referer: `${ORIGIN}/` },
+        headers: buildBrowserHeaders(termUrl, {
+          browserProfile: session.browserProfile,
+          fetchMode: 'cors',
+          origin: ORIGIN,
+          referer: refererPath,
+          locale,
+          extra: { Cookie: cookieHeader },
+        }),
         body: '',
       },
     ).catch(() => {});
 
     if (ephemeral && conversationId) {
-      void deleteConversationQuietly(conversationId, session);
+      scheduleConversationDelete(conversationId, session);
     }
   }
 }
@@ -1649,31 +2028,24 @@ export async function runGeminiBg3(options) {
     profile,
     ephemeral = process.env.GEMINI_EDGE_KEEP_HISTORY !== '1',
     onProgress = null,
+    maxConcurrency = DEFAULT_BG3_MAX_CONCURRENCY,
+    staggerMs = DEFAULT_BG3_STAGGER_MS,
+    staggerJitterMs = DEFAULT_BG3_STAGGER_JITTER_MS,
+    lockWaitMs = 300_000,
   } = options;
 
   const directory = edgeProfileDir(profile);
-  let session = await ensureBg3Session(directory, signal);
-
+  let slot = null;
   try {
-    const text = await executeSingleBg3Stream({
-      prompt,
-      mode,
-      thinking,
-      hasTools,
-      maxOutputChars,
-      timeoutMs,
-      firstTextTimeoutMs,
-      ephemeral,
-      session,
-      signal,
-      onProgress,
+    slot = await acquireTurnSlot(directory, signal, {
+      maxConcurrency,
+      waitMs: lockWaitMs,
+      ttlMs: Math.max(timeoutMs + 120_000, 10 * 60_000),
     });
-    writeSessionDisk(directory, session);
-    return rawCode ? extractSingleCodeBlock(text) : text;
-  } catch (error) {
-    // On auth/XSRF expiry, refresh cookies once via headless Edge CDP and retry!
-    if (!signal?.aborted && error?.code === 'GEMINI_WEB_AUTH_REQUIRED') {
-      session = await ensureBg3Session(directory, signal, { forceRefresh: true, forceCdpHarvest: true });
+    let session = await ensureBg3Session(directory, signal);
+    slot.touch();
+
+    try {
       const text = await executeSingleBg3Stream({
         prompt,
         mode,
@@ -1683,13 +2055,44 @@ export async function runGeminiBg3(options) {
         timeoutMs,
         firstTextTimeoutMs,
         ephemeral,
+        directory,
+        lockWaitMs,
+        staggerMs,
+        staggerJitterMs,
         session,
         signal,
         onProgress,
       });
       writeSessionDisk(directory, session);
       return rawCode ? extractSingleCodeBlock(text) : text;
+    } catch (error) {
+      // On auth/XSRF expiry, refresh cookies once via headless Edge CDP and retry!
+      if (!signal?.aborted && error?.code === 'GEMINI_WEB_AUTH_REQUIRED') {
+        session = await ensureBg3Session(directory, signal, { forceRefresh: true, forceCdpHarvest: true });
+        slot.touch();
+        const text = await executeSingleBg3Stream({
+          prompt,
+          mode,
+          thinking,
+          hasTools,
+          maxOutputChars,
+          timeoutMs,
+          firstTextTimeoutMs,
+          ephemeral,
+          directory,
+          lockWaitMs,
+          staggerMs,
+          staggerJitterMs,
+          session,
+          signal,
+          onProgress,
+        });
+        writeSessionDisk(directory, session);
+        return rawCode ? extractSingleCodeBlock(text) : text;
+      }
+      throw error;
     }
-    throw error;
+  } finally {
+    slot?.release();
   }
 }

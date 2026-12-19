@@ -85,6 +85,10 @@ Other CLI flags on `scripts/start-gemini-edge.mjs`:
 | `GEMINI_BROWSER_PATH` | *(auto-detected)* | Explicit path to Edge, Chrome, Chromium, or Brave executable (`MSEDGE_PATH` / `CHROME_PATH` also accepted). |
 | `GEMINI_EDGE_PROXY` | *(env / OS system proxy)* | Explicit HTTP proxy URL (e.g. `http://127.0.0.1:10808`). |
 | `GEMINI_EDGE_KEEP_HISTORY` | `0` | Set to `1` to keep generated chats in Gemini Recent Chats instead of auto-deleting via `GzXR5e`. |
+| `GEMINI_EDGE_BG3_MAX_CONCURRENCY` | `2` | Maximum simultaneous BG3 streams per profile (`1..4`) to prevent bursty multi-agent rate-limit triggers. |
+| `GEMINI_EDGE_BG3_STAGGER_MS` | `1400` | Base minimum gap (ms) plus `0..800ms` jitter between consecutive BG3 session handshakes. |
+| `GEMINI_EDGE_DELETE_DELAY_MS` | `4500` | Initial cooldown delay (ms) before background `GzXR5e` ephemeral chat deletion begins. |
+| `GEMINI_EDGE_DELETE_INTERVAL_MS` | `3000` | Minimum spacing (ms) between consecutive `GzXR5e` chat deletion RPCs (auto-aborts queue on HTTP `429`). |
 | `GEMINI_EDGE_TRANSPORT` | `bg3` | Set to `cdp` to force the legacy headless browser DOM/CDP driver instead of zero-browser BG3 WebChannel. |
 | `GEMINI_EDGE_CDP_FALLBACK` | `0` | Set to `1` to fall back to headless CDP automatically on unexpected non-auth BG3 transport errors. |
 
