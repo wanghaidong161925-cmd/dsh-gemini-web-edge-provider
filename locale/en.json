@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Gemini Web model provider",
-    "description": "Adds a Gemini Web (Edge) group to the model selector (Hydrogen, Auto, Neon, and Carbon with Low/Medium/High reasoning efforts) using your signed-in gemini.google.com session instead of an API key. Streams reasoning and text deltas directly over BG3 WebChannel with zero running browser during turns, bridges DSH local tool calls via JSON protocol, renews expired cookies through an isolated local Chromium profile ($DSH_HOME/cache/gemini-edge-profile), and deletes ephemeral web chats via GzXR5e after each turn. Text input only; run dsh-gemini-web-login (or start-gemini-edge.mjs --login) once to sign in."
+    "description": "Connects your signed-in Google Gemini web account to DSH without an API key, with model switching, thinking tiers, and local tool calling."
   }
 }

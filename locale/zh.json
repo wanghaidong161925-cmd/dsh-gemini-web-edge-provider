@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Gemini Web 模型提供方",
-    "description": "在模型选择器中新增独立的 Gemini Web (Edge) 分组（Hydrogen、自动、Neon、Carbon，支持低/中/高思考等级），复用你已登录的 gemini.google.com 网页会话而无需 API Key。日常对话采用零浏览器 BG3 WebChannel 直连实时流式推送思考与文本增量，支持 DSH 本地工具调用与多路并发，Cookie 存于独立目录 $DSH_HOME/cache/gemini-edge-profile 并在过期时自动通过本地无头浏览器续期，每轮结束后经 GzXR5e 静默清理网页端临时对话记录。仅支持文本输入；首次使用请运行一次 dsh-gemini-web-login（或 start-gemini-edge.mjs --login）完成登录。"
+    "description": "免 API Key 接入已登录的网页版 Google Gemini，支持四档模型切换、思考强度选择与本地工具调用。"
   }
 }

@@ -1,8 +1,8 @@
 {
   "name": "dsh-gemini-web-edge-provider",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "type": "module",
-  "description": "Google Gemini Web LLM provider for DeepSeek Harness: registers 4 Hydrogen, Auto, 4 Neon, and 4 Carbon (Ultra Deep Think) over zero-browser BG3 WebChannel streaming with client tool calling, automatic Chromium cookie renewal, and post-turn GzXR5e chat cleanup.",
+  "description": "Connects your signed-in Google Gemini web account to DSH without an API key, with model switching, thinking tiers, and local tool calling.",
   "license": "MIT",
   "author": "wanghaidong161925-cmd",
   "repository": {
