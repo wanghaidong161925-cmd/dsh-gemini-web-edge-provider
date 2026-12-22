@@ -17,6 +17,8 @@ Registers an independent `gemini-web-edge` (`Gemini Web (Edge)`) provider in the
   - `gemini-web-carbon` (`MODE_CATEGORY_ULTRA`, `/agent` `FEATURE_MODE_REMY` transport for Google AI Ultra accounts; falls back gracefully if the signed-in account does not offer Ultra)
 - **DSH local tool-call bridge / 本地工具调用协议桥接**
   Bridges DSH's `ToolSchema` catalog via a JSON `{"tool_calls":[...]}` protocol with container-aware JSON repair, streaming holdback so raw tool JSON never leaks into visible prose, and automatic stripping of Gemini 4 internal `?code_reference` / `?code_stdout` scratchpad blocks.
+- **Multimodal image input (`['text', 'image']`) / 原生图片多模态上传**
+  Uploads user-attached screenshots and `read_image` tool outputs directly to Google Scotty (`push.clients6.google.com/upload/`) with a 6-hour SHA-256 `blobId` cache (zero re-upload overhead across multi-step tool turns, up to 10 active images / 20 MB each per turn).
 - **Silent post-turn chat cleanup (`GzXR5e`) / 对话后自动无痕清理**
   Automatically deletes each ephemeral `c_<id>` conversation asynchronously via `batchexecute?rpcids=GzXR5e` after turn completion (disable with `GEMINI_EDGE_KEEP_HISTORY=1`).
 - **Isolated Chromium cookie profile & auto-renewal / 独立目录登录与自动续期**
@@ -72,7 +74,7 @@ Other CLI flags on `scripts/start-gemini-edge.mjs`:
 | `gemini-web-carbon` | `Gemini Web · Carbon` | `low` / `medium` / `high` | Google AI Ultra Deep Think (`MODE_CATEGORY_ULTRA` + `FEATURE_MODE_REMY`). Automatic 30-minute circuit-breaker failover to `gemini-web-hydrogen` (`high`) on quota exhaustion or stall. |
 
 **Limitations / 限制**：
-- Input modality is `text` only (`inputModalities: ['text']`); image attachments are not forwarded by this adapter.
+- Input modalities: `text` and `image` (`inputModalities: ['text', 'image']`, up to 10 active images per turn, 20 MB per image); audio/video attachments are not forwarded.
 - Uses an unofficial Google Gemini Web client protocol (`executeGraphqlStream` / `batchexecute`) authenticated with your own browser session cookies stored locally on your machine.
 
 ---

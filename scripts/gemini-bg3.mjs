@@ -41,6 +41,36 @@ const DEFAULT_BL = 'boq_gemini-web-uiserver_20261120.16_p0';
 const DEFAULT_GQL_SIGNATURE = '2//jkyLeqbh5nmFyM/1TSaWdaQv9jYNtCq858xN60Xi+M=';
 const DEFAULT_GQL_OPERATION = 'graphqlSubscriptionChatTransportSubscription';
 const CLIENT_CAPABILITIES_IDS = [4, 33, 22, 6, 16, 19, 20, 38];
+const DEFAULT_UPLOAD_URL = 'https://push.clients6.google.com/upload/';
+const DEFAULT_UPLOAD_FEED = 'feeds/mcudyrk2a4khkz';
+const DEFAULT_UPLOAD_PCTX = 'CgcSBWjK7pYx';
+const DEFAULT_UPLOAD_TENANT = 'bard-storage';
+const ALLOWED_UPLOAD_HOSTS = new Set([
+  'push.clients6.google.com',
+  'contribution-qw.usercontent.google.com',
+  'contribution-rt.usercontent.google.com',
+]);
+export const MAX_MEDIA_UPLOAD_BYTES = 20 * 1024 * 1024;
+export const MAX_ATTACHMENTS_PER_TURN = 10;
+const SCOTTY_CHUNK_BYTES = 2 * 1024 * 1024;
+const SCOTTY_BLOB_TTL_MS = 6 * 3600_000;
+const SCOTTY_BLOB_MAX_ENTRIES = 256;
+const MEDIA_MIME_EXT = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/bmp': '.bmp',
+  'image/avif': '.avif',
+  'image/heic': '.heic',
+  'image/heif': '.heif',
+  'image/svg+xml': '.svg',
+  'image/x-icon': '.ico',
+  'image/vnd.microsoft.icon': '.ico',
+  'image/tiff': '.tiff',
+  'application/pdf': '.pdf',
+};
 
 const WIZ_SYNC_TTL_MS = 45 * 60_000;
 const PROXY_CACHE_TTL_MS = 30_000;
@@ -63,6 +93,7 @@ const TERMINAL_PHASES = new Set([
 const MODE_CATEGORY_SPECS = {
   auto: ['MODE_CATEGORY_AUTO', 4],
   hydrogen: ['MODE_CATEGORY_FAST', 1],
+  helium: ['MODE_CATEGORY_FAST', 1],
   fast: ['MODE_CATEGORY_FAST', 1],
   thinking: ['MODE_CATEGORY_THINKING', 2],
   neon: ['MODE_CATEGORY_PRO', 3],
@@ -127,6 +158,7 @@ bg3Runtime.deleteQueue ??= new Map();
 bg3Runtime.deleteTimer ??= null;
 bg3Runtime.deleteDraining ??= false;
 bg3Runtime.lastDeleteAt ??= 0;
+bg3Runtime.scottyBlobCache ??= new Map(); // cacheKey -> { blobId, expiresAt }
 
 function makeCodedError(message, code, extra = {}) {
   const err = new Error(message);
@@ -535,14 +567,18 @@ export function httpsRequest(
 
     const sendOverTls = tlsSocket => {
       activeSocket = tlsSocket;
+      const wireBody =
+        body instanceof Uint8Array && !Buffer.isBuffer(body)
+          ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+          : body;
       const reqHeaders = {
         Host: u.host,
         'User-Agent': resolveBrowserFingerprint().userAgent,
         Connection: 'close',
         ...headers,
       };
-      if (body !== null && body !== undefined && reqHeaders['Content-Length'] === undefined) {
-        reqHeaders['Content-Length'] = Buffer.byteLength(body);
+      if (wireBody !== null && wireBody !== undefined && reqHeaders['Content-Length'] === undefined) {
+        reqHeaders['Content-Length'] = Buffer.byteLength(wireBody);
       }
       let agent = false;
       if (tlsSocket) {
@@ -558,7 +594,7 @@ export function httpsRequest(
           agent,
           maxHeaderSize: 131072,
           headers: reqHeaders,
-          ...(tlsSocket ? {} : { ALPNProtocols: ['http/1.1'] }),
+          ...(tlsSocket ? {} : { ALPNProtocols: ['http/1.1'], family: 4 }),
         },
         resp => {
           resetIdleTimer();
@@ -584,7 +620,9 @@ export function httpsRequest(
       );
       activeReq = req;
       req.on('error', fail);
-      if (body !== null && body !== undefined) req.write(body);
+      if (wireBody !== null && wireBody !== undefined && Buffer.byteLength(wireBody) > 0) {
+        req.write(wireBody);
+      }
       req.end();
     };
 
@@ -1124,6 +1162,9 @@ async function syncWizAndModels(cookiesObj, signal, browserProfile = null) {
       rpcPrefix,
       agentSupported,
       gqlSig: sigMatch?.[1] || DEFAULT_GQL_SIGNATURE,
+      uploadUrl: String(wiz.h1eoVe || DEFAULT_UPLOAD_URL).trim() || DEFAULT_UPLOAD_URL,
+      uploadFeed: String(wiz.qKIAYe || DEFAULT_UPLOAD_FEED).trim() || DEFAULT_UPLOAD_FEED,
+      uploadPctx: String(wiz.Ylro7b || DEFAULT_UPLOAD_PCTX).trim() || DEFAULT_UPLOAD_PCTX,
     },
     availableModels,
     syncedAt: Date.now(),
@@ -1255,20 +1296,27 @@ export function resolveBg3ModelAndFeature({ mode = 'hydrogen', thinking = null, 
   }
 
   const effortKey =
-    thinking && key !== 'auto' && finalCatEnum !== 'MODE_CATEGORY_AUTO'
+    thinking &&
+    key !== 'auto' &&
+    finalCatEnum !== 'MODE_CATEGORY_AUTO' &&
+    finalCatEnum !== 'MODE_CATEGORY_FLASH_LITE'
       ? String(thinking).trim().toLowerCase()
       : 'auto';
   const [thinkingEnum, thinkingNum] = EFFORT_SPECS[effortKey] || EFFORT_SPECS.auto;
 
-  // CRITICAL (from xsser/agx vertex_gateway.py L1902–1908):
-  // - `4 Carbon` (`MODE_CATEGORY_ULTRA`) REQUIRES `FEATURE_MODE_REMY` (`isAgentChat: true`);
-  //   sending `4 Carbon` in pure `chat` mode deadlocks forever in `ROUTED` phase!
-  // - Non-Ultra models (`4 Hydrogen`, `4 Neon`, `Auto`) use pure `chat` mode (`isAgentChat: false`):
-  //   1) Honors all 3 thinking levels (`STANDARD=1`, `MEDIUM=4`, `EXTENDED=2`), whereas `remy`
-  //      clamps non-Ultra models to `STANDARD=1` (xsser/agx Issue #8), and
-  //   2) Prevents drifting into Google's cloud sandbox when DSH client tools are declared (Issue #3).
-  const isUltra = finalCatEnum === 'MODE_CATEGORY_ULTRA';
-  const useRemy = isUltra && session?.wiz?.agentSupported !== false;
+  // Starting with `boq_gemini-web-uiserver_20261218.13_p0` (Helium / Task-mode unification),
+  // `/agent`-enabled sessions (`agentSupported !== false`) route ALL 4 modes (`Helium/Hydrogen`,
+  // `Auto`, `Neon`, `Carbon`) over `FEATURE_MODE_REMY` (`isAgentChat: true`, preserving
+  // `Neon High` `THINKING_LEVEL_EXTENDED`), whereas sending `isAgentChat: false` on an `/agent`
+  // WIZ session stalls indefinitely in `ROUTED`. Accounts without `/agent` (`agentSupported: false`,
+  // synced from `/app`) automatically fall back to pure `chat` (`isAgentChat: false`).
+  const envFm = String(process.env.GEMINI_EDGE_FEATURE_MODE || 'auto').trim().toLowerCase();
+  const useRemy =
+    envFm === 'chat'
+      ? false
+      : envFm === 'remy'
+        ? true
+        : session?.wiz?.agentSupported !== false;
 
   return {
     modeId,
@@ -1570,6 +1618,335 @@ export function extractBg3EventSnapshot(item) {
 }
 
 // ============================================================================
+// 4b. Google Scotty Resumable Media Upload (`push.clients6.google.com/upload/`)
+// ============================================================================
+
+export function extensionForMime(mimeType) {
+  const norm = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  return MEDIA_MIME_EXT[norm] || '.bin';
+}
+
+export function sniffMediaMime(data, fallback = '', { allowPdf = true } = {}) {
+  const buf = Buffer.isBuffer(data)
+    ? data
+    : data instanceof Uint8Array
+      ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+      : Buffer.alloc(0);
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+    return 'image/png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (buf.length >= 6) {
+    const g = buf.subarray(0, 6).toString('ascii');
+    if (g === 'GIF87a' || g === 'GIF89a') return 'image/gif';
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp';
+  }
+  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) {
+    return 'image/bmp';
+  }
+  if (buf.length >= 4 && buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] === 0x00) {
+    return 'image/x-icon';
+  }
+  if (buf.length >= 4) {
+    const t = buf.subarray(0, 4);
+    if ((t[0] === 0x49 && t[1] === 0x49 && t[2] === 0x2a && t[3] === 0x00) ||
+        (t[0] === 0x4d && t[1] === 0x4d && t[2] === 0x00 && t[3] === 0x2a)) {
+      return 'image/tiff';
+    }
+  }
+  if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = buf.subarray(8, 12).toString('ascii');
+    if (brand === 'avif' || brand === 'avis') return 'image/avif';
+    if (['heic', 'heix', 'hevc', 'mif1', 'hevx'].includes(brand)) return 'image/heic';
+    if (brand === 'msf1') return 'image/heif';
+  }
+  if (allowPdf && buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-') {
+    return 'application/pdf';
+  }
+  if (buf.length > 0) {
+    const head = buf.subarray(0, Math.min(512, buf.length)).toString('utf8').replace(/^\uFEFF/, '').trimStart().toLowerCase();
+    if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) {
+      return 'image/svg+xml';
+    }
+  }
+  let fb = String(fallback || '').split(';')[0].trim().toLowerCase();
+  if (fb === 'image/jpg') fb = 'image/jpeg';
+  if (fb.startsWith('image/')) return fb;
+  if (allowPdf && fb === 'application/pdf') return fb;
+  return '';
+}
+
+export function inferBg3FileType(mimeType, filename = '') {
+  const mime = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  if (mime.startsWith('image/')) return 'FILE_TYPE_IMAGE';
+  if (mime === 'application/pdf') return 'FILE_TYPE_PDF';
+  if (mime.startsWith('audio/')) return 'FILE_TYPE_AUDIO';
+  if (mime.startsWith('video/')) return 'FILE_TYPE_VIDEO';
+  if (mime === 'application/json') return 'FILE_TYPE_JSON';
+  if (mime.startsWith('text/')) return 'FILE_TYPE_TEXT';
+  const ext = path.extname(String(filename || '')).toLowerCase();
+  if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif', '.heic', '.heif', '.svg', '.ico', '.tiff'].includes(ext)) {
+    return 'FILE_TYPE_IMAGE';
+  }
+  if (ext === '.pdf') return 'FILE_TYPE_PDF';
+  return 'FILE_TYPE_UNKNOWN';
+}
+
+function resolveSafeUploadTarget(session) {
+  const rawUrl = String(session?.wiz?.uploadUrl || DEFAULT_UPLOAD_URL).trim();
+  let uploadUrl = DEFAULT_UPLOAD_URL;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'https:' && ALLOWED_UPLOAD_HOSTS.has(parsed.hostname.toLowerCase())) {
+      uploadUrl = parsed.href;
+    }
+  } catch { /* use default */ }
+  const feed = String(session?.wiz?.uploadFeed || DEFAULT_UPLOAD_FEED).trim() || DEFAULT_UPLOAD_FEED;
+  const pctx = String(session?.wiz?.uploadPctx || DEFAULT_UPLOAD_PCTX).trim() || DEFAULT_UPLOAD_PCTX;
+  return { uploadUrl, feed, pctx };
+}
+
+function scottyAccountCacheKey(session, cookieHeader) {
+  const ident = String(session?.wiz?.gaiaId || session?.wiz?.email || cookieHeader || '').trim();
+  if (!ident) return '';
+  return crypto.createHash('sha256').update(ident, 'utf8').digest('hex').slice(0, 16);
+}
+
+export function clearScottyBlobCache() {
+  bg3Runtime.scottyBlobCache.clear();
+}
+
+export async function uploadScottyBlob({
+  data,
+  mimeType,
+  session,
+  signal = null,
+  timeoutMs = 60_000,
+  useCache = true,
+  requestFn = httpsRequest,
+}) {
+  const buf = Buffer.isBuffer(data)
+    ? data
+    : data instanceof Uint8Array
+      ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+      : null;
+  if (!buf || buf.length === 0) {
+    throw makeCodedError('Cannot upload empty image/media payload.', 'GEMINI_WEB_INVALID_MEDIA');
+  }
+  if (buf.length > MAX_MEDIA_UPLOAD_BYTES) {
+    throw makeCodedError(
+      `Image/media size (${buf.length} bytes) exceeds 20 MB upload limit.`,
+      'GEMINI_WEB_MEDIA_TOO_LARGE',
+    );
+  }
+  const cookieHeader = formatCookieHeader(session?.cookies || {});
+  if (!cookieHeader) {
+    throw makeCodedError('Missing session cookies for Scotty media upload.', 'GEMINI_WEB_AUTH_REQUIRED');
+  }
+  const normMime = sniffMediaMime(buf, mimeType) || 'image/png';
+  const acctKey = scottyAccountCacheKey(session, cookieHeader);
+  const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+  const cacheKey = `${acctKey}:${sha256}:${normMime}`;
+  const now = Date.now();
+
+  if (useCache && acctKey) {
+    const hit = bg3Runtime.scottyBlobCache.get(cacheKey);
+    if (hit && now < hit.expiresAt && hit.blobId) {
+      return hit.blobId;
+    }
+    if (hit) bg3Runtime.scottyBlobCache.delete(cacheKey);
+  }
+
+  const { uploadUrl, feed, pctx } = resolveSafeUploadTarget(session);
+  const locale = session?.wiz?.locale || 'zh-CN';
+  const referer = session?.wiz?.agentSupported ? `${ORIGIN}/agent` : `${ORIGIN}/app`;
+  const commonExtra = {
+    Cookie: cookieHeader,
+    'Push-ID': feed,
+    'X-Tenant-Id': DEFAULT_UPLOAD_TENANT,
+    ...(pctx ? { 'X-Client-Pctx': pctx } : {}),
+  };
+
+  const initRes = await requestFn(uploadUrl, {
+    method: 'POST',
+    timeoutMs: Math.min(30_000, Math.max(8_000, timeoutMs)),
+    signal,
+    headers: buildBrowserHeaders(uploadUrl, {
+      browserProfile: session?.browserProfile,
+      fetchMode: 'cors',
+      origin: ORIGIN,
+      referer,
+      locale,
+      extra: {
+        ...commonExtra,
+        'X-Goog-Upload-Command': 'start',
+        'X-Goog-Upload-Protocol': 'resumable',
+        'X-Goog-Upload-Header-Content-Length': String(buf.length),
+        'X-Goog-Upload-Header-Content-Type': normMime,
+      },
+    }),
+    body: Buffer.alloc(0),
+  });
+  mergeSetCookies(session.cookies, initRes.headers?.['set-cookie']);
+
+  if (initRes.status === 401 || initRes.status === 403) {
+    throw makeCodedError(
+      `Scotty media upload auth expired (HTTP ${initRes.status}).`,
+      'GEMINI_WEB_AUTH_REQUIRED',
+    );
+  }
+  if (initRes.status === 429) {
+    throw makeCodedError('Scotty media upload rate-limited (HTTP 429).', 'GEMINI_WEB_RATE_LIMITED');
+  }
+  if (initRes.status !== 200) {
+    throw makeCodedError(
+      `Scotty media upload init failed (HTTP ${initRes.status}): ${String(initRes.body || '').slice(0, 200)}`,
+      'GEMINI_WEB_ERROR',
+    );
+  }
+
+  const sessionUrl = String(initRes.headers?.['x-goog-upload-url'] || initRes.headers?.location || '').trim();
+  if (!sessionUrl.startsWith('https://')) {
+    throw makeCodedError('Scotty upload init did not return a valid HTTPS session URL.', 'GEMINI_WEB_ERROR');
+  }
+
+  let offset = 0;
+  let finalRes = null;
+  while (offset < buf.length) {
+    const end = Math.min(offset + SCOTTY_CHUNK_BYTES, buf.length);
+    const isLast = end >= buf.length;
+    const cmd = isLast ? 'upload, finalize' : 'upload';
+    const chunk = buf.subarray(offset, end);
+    const upRes = await requestFn(sessionUrl, {
+      method: 'POST',
+      timeoutMs: Math.max(15_000, timeoutMs),
+      signal,
+      headers: buildBrowserHeaders(sessionUrl, {
+        browserProfile: session?.browserProfile,
+        fetchMode: 'cors',
+        origin: ORIGIN,
+        referer,
+        locale,
+        extra: {
+          ...commonExtra,
+          'X-Goog-Upload-Command': cmd,
+          'X-Goog-Upload-Offset': String(offset),
+          'Content-Type': normMime,
+        },
+      }),
+      body: chunk,
+    });
+    mergeSetCookies(session.cookies, upRes.headers?.['set-cookie']);
+    if (upRes.status === 401 || upRes.status === 403) {
+      throw makeCodedError(`Scotty chunk upload auth expired (HTTP ${upRes.status}).`, 'GEMINI_WEB_AUTH_REQUIRED');
+    }
+    if (upRes.status === 429) {
+      throw makeCodedError('Scotty chunk upload rate-limited (HTTP 429).', 'GEMINI_WEB_RATE_LIMITED');
+    }
+    if (upRes.status !== 200) {
+      throw makeCodedError(
+        `Scotty chunk upload failed at offset ${offset} (HTTP ${upRes.status}): ${String(upRes.body || '').slice(0, 200)}`,
+        'GEMINI_WEB_ERROR',
+      );
+    }
+    offset = end;
+    finalRes = upRes;
+    if (String(upRes.headers?.['x-goog-upload-status'] || '').toLowerCase() === 'final') {
+      break;
+    }
+  }
+
+  let blobId = String(
+    finalRes?.headers?.['x-goog-upload-header-blob-id'] ||
+      finalRes?.headers?.['x-goog-upload-blob-id'] ||
+      finalRes?.headers?.['x-goog-upload-id'] ||
+      '',
+  ).trim();
+
+  if (!blobId && finalRes?.body?.trim()) {
+    const rawBody = finalRes.body.trim();
+    try {
+      const parsed = JSON.parse(rawBody);
+      if (parsed && typeof parsed === 'object') {
+        for (const k of ['blobId', 'scottyBlobId', 'blob_ref', 'blobRef', 'id']) {
+          if (typeof parsed[k] === 'string' && parsed[k].trim()) {
+            blobId = parsed[k].trim();
+            break;
+          }
+        }
+      }
+    } catch {
+      if (!/^<!doctype|^<html/i.test(rawBody)) {
+        blobId = rawBody;
+      }
+    }
+  }
+
+  if (!blobId) {
+    throw makeCodedError('Scotty media upload completed without returning a blobId.', 'GEMINI_WEB_ERROR');
+  }
+
+  if (useCache && acctKey) {
+    if (bg3Runtime.scottyBlobCache.size >= SCOTTY_BLOB_MAX_ENTRIES) {
+      for (const [k, v] of bg3Runtime.scottyBlobCache.entries()) {
+        if (now >= v.expiresAt) bg3Runtime.scottyBlobCache.delete(k);
+      }
+      while (bg3Runtime.scottyBlobCache.size >= SCOTTY_BLOB_MAX_ENTRIES) {
+        const oldest = bg3Runtime.scottyBlobCache.keys().next().value;
+        if (!oldest) break;
+        bg3Runtime.scottyBlobCache.delete(oldest);
+      }
+    }
+    bg3Runtime.scottyBlobCache.set(cacheKey, { blobId, expiresAt: now + SCOTTY_BLOB_TTL_MS });
+  }
+
+  return blobId;
+}
+
+export async function uploadMediaAttachments(
+  mediaItems,
+  session,
+  { signal = null, timeoutMs = 60_000, useCache = true, requestFn = httpsRequest } = {},
+) {
+  if (!Array.isArray(mediaItems) || mediaItems.length === 0) return [];
+  const bounded = mediaItems.slice(-MAX_ATTACHMENTS_PER_TURN);
+  const out = [];
+  for (let i = 0; i < bounded.length; i++) {
+    signal?.throwIfAborted?.();
+    const item = bounded[i];
+    if (!item) continue;
+    if (item.blob?.blobId && item.name) {
+      out.push(item);
+      continue;
+    }
+    const normMime = sniffMediaMime(item.data, item.mimeType) || 'image/png';
+    const fname = String(item.filename || `image_${i + 1}${extensionForMime(normMime)}`);
+    const blobId = await uploadScottyBlob({
+      data: item.data,
+      mimeType: normMime,
+      session,
+      signal,
+      timeoutMs,
+      useCache,
+      requestFn,
+    });
+    out.push({
+      name: fname,
+      blob: {
+        fileType: inferBg3FileType(normMime, fname),
+        mimeType: normMime,
+        blobId,
+      },
+    });
+  }
+  return out;
+}
+
+// ============================================================================
 // 5. Direct BG3 WebChannel Conversation Runner (`runGeminiBg3`)
 // ============================================================================
 
@@ -1604,6 +1981,7 @@ function classifyBg3ServerError(errObj, httpStatus = 0) {
 
 async function executeSingleBg3Stream({
   prompt,
+  attachments = null,
   mode,
   thinking,
   hasTools,
@@ -1659,7 +2037,11 @@ async function executeSingleBg3Stream({
   const encInit = encodeURIComponent(initLines.map(l => `${l}\r\n`).join(''));
 
   const reqObj = {
-    query: { text: prompt, isZeroStatePrompt: false },
+    query: {
+      text: prompt,
+      isZeroStatePrompt: false,
+      ...(Array.isArray(attachments) && attachments.length > 0 ? { attachments } : {}),
+    },
     enableTokenStreaming: true,
     disableQuiz: false,
     clientCapabilities: ['AST', 'MULTI_MODE_PICKER'],
@@ -2017,6 +2399,8 @@ function extractSingleCodeBlock(markdown) {
 export async function runGeminiBg3(options) {
   const {
     prompt,
+    mediaItems = null,
+    attachments: prebuiltAttachments = null,
     timeoutMs = 300_000,
     maxOutputChars = 2_000_000,
     signal,
@@ -2046,8 +2430,14 @@ export async function runGeminiBg3(options) {
     slot.touch();
 
     try {
+      const attachments =
+        Array.isArray(prebuiltAttachments) && prebuiltAttachments.length > 0
+          ? prebuiltAttachments
+          : await uploadMediaAttachments(mediaItems, session, { signal, timeoutMs: Math.min(60_000, timeoutMs) });
+      slot.touch();
       const text = await executeSingleBg3Stream({
         prompt,
+        attachments,
         mode,
         thinking,
         hasTools,
@@ -2068,10 +2458,21 @@ export async function runGeminiBg3(options) {
     } catch (error) {
       // On auth/XSRF expiry, refresh cookies once via headless Edge CDP and retry!
       if (!signal?.aborted && error?.code === 'GEMINI_WEB_AUTH_REQUIRED') {
+        clearScottyBlobCache();
         session = await ensureBg3Session(directory, signal, { forceRefresh: true, forceCdpHarvest: true });
+        slot.touch();
+        const attachments =
+          Array.isArray(prebuiltAttachments) && prebuiltAttachments.length > 0
+            ? prebuiltAttachments
+            : await uploadMediaAttachments(mediaItems, session, {
+                signal,
+                timeoutMs: Math.min(60_000, timeoutMs),
+                useCache: false,
+              });
         slot.touch();
         const text = await executeSingleBg3Stream({
           prompt,
+          attachments,
           mode,
           thinking,
           hasTools,

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Gemini Web model provider",
-    "description": "Connects your signed-in Google Gemini web account to DSH without an API key, with model switching, thinking tiers, and local tool calling."
+    "description": "Connects your signed-in Google Gemini web account to DSH without an API key, with model switching, thinking tiers, image input, and local tool calling."
   }
 }

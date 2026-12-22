@@ -5,8 +5,15 @@
 import { runGemini } from './scripts/gemini-web.mjs';
 import { sanitizeLcs } from './scripts/sanitize.mjs';
 import { renderTools, extractToolCalls, makeCallId, isBlockedToolName } from './scripts/tools.mjs';
+import {
+  sniffMediaMime,
+  extensionForMime,
+  MAX_MEDIA_UPLOAD_BYTES,
+  MAX_ATTACHMENTS_PER_TURN,
+} from './scripts/gemini-bg3.mjs';
 
 const PROVIDER_ID = 'gemini-web-edge';
+const TARGET_MAX_IMAGE_BYTES = 18 * 1024 * 1024;
 
 /** Gemini web modes, in recommended / ascending reasoning order. */
 const MODES = [
@@ -78,14 +85,23 @@ const STALLED_MODES_KEY = Symbol.for('dsh.gemini-web-edge.stalledModes.v1');
 const sharedStalledModes = (globalThis[STALLED_MODES_KEY] ??= new Map());
 const MAX_STALL_ATTEMPTS = 2;
 const STALL_CODES = new Set(['GEMINI_WEB_STALLED', 'GEMINI_WEB_TIMEOUT']);
-const FAST_FAIL_CODES = new Set(['GEMINI_WEB_AUTH_REQUIRED', 'GEMINI_WEB_CAPTCHA_BLOCKED']);
+const FAST_FAIL_CODES = new Set([
+  'GEMINI_WEB_AUTH_REQUIRED',
+  'GEMINI_WEB_CAPTCHA_BLOCKED',
+  'GEMINI_WEB_IMAGE_UNAVAILABLE',
+  'GEMINI_WEB_INVALID_MEDIA',
+  'GEMINI_WEB_MEDIA_TOO_LARGE',
+]);
 const ATTEMPT_TIMEOUT_MS = 240_000;
 const ATTEMPT_ABORT_MS = ATTEMPT_TIMEOUT_MS + 60_000;
 const MAX_PROMPT_CHARS = 750_000;
 const LIVE_TAIL_GUARD_CHARS = 16;
 
 export const name = 'llm-gemini-web-edge';
-export const inject = ['llm'];
+export const inject = {
+  llm: { required: true },
+  attachments: { required: false },
+};
 
 // History poisoning guard applied ONLY to plain-text blocks of assistant turns.
 function isPoisonedAssistantText(text) {
@@ -144,6 +160,134 @@ function sanitizeControlChars(text) {
   return out;
 }
 
+function decodeInlineMediaBuffer(raw, fallbackMime = '') {
+  if (Buffer.isBuffer(raw)) {
+    return { buf: raw, mimeHint: fallbackMime };
+  }
+  if (raw instanceof Uint8Array) {
+    return { buf: Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength), mimeHint: fallbackMime };
+  }
+  if (typeof raw !== 'string') return null;
+  let s = raw.trim();
+  if (!s) return null;
+  let mimeHint = fallbackMime;
+  if (s.startsWith('data:')) {
+    const comma = s.indexOf(',');
+    if (comma < 0) return null;
+    const meta = s.slice(5, comma);
+    const payload = s.slice(comma + 1);
+    const semi = meta.split(';');
+    if (semi[0] && semi[0].includes('/')) mimeHint = semi[0].trim().toLowerCase();
+    if (semi.some(p => p.trim().toLowerCase() === 'base64')) {
+      s = payload.replace(/\s+/g, '');
+    } else {
+      return { buf: Buffer.from(decodeURIComponent(payload), 'utf8'), mimeHint };
+    }
+  } else {
+    s = s.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4 !== 0) s += '=';
+  }
+  try {
+    const buf = Buffer.from(s, 'base64');
+    return buf.length > 0 ? { buf, mimeHint } : null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveBlockMedia(block, { readImage = null, signal = null, skipBinary = false } = {}) {
+  if (!block || (block.type !== 'image' && block.type !== 'file')) return null;
+  if (block.offloaded === true) {
+    return { kind: 'placeholder', text: '[此历史图像已由 DSH 卸载，本次未重复发送像素]' };
+  }
+  if (skipBinary) {
+    return { kind: 'placeholder', text: '[attachment]' };
+  }
+
+  // 1. DSH standard ImageBlock (`block.attachment` resolved via Cordis `attachments` store)
+  if (block.type === 'image' && block.attachment && typeof block.attachment.attachmentId === 'string') {
+    if (typeof readImage !== 'function') {
+      const err = new Error('宿主附件服务不可用，无法读取图片字节（GEMINI_WEB_IMAGE_UNAVAILABLE）。');
+      err.code = 'GEMINI_WEB_IMAGE_UNAVAILABLE';
+      throw err;
+    }
+    const stored = await readImage(block.attachment, signal);
+    const rawBytes = stored?.data;
+    if (!(rawBytes instanceof Uint8Array) || rawBytes.byteLength === 0) {
+      const err = new Error('DSH 附件服务返回了空图像数据（GEMINI_WEB_INVALID_MEDIA）。');
+      err.code = 'GEMINI_WEB_INVALID_MEDIA';
+      throw err;
+    }
+    const buf = Buffer.isBuffer(rawBytes)
+      ? rawBytes
+      : Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+    if (buf.length > MAX_MEDIA_UPLOAD_BYTES) {
+      const err = new Error(`图像大小（${buf.length} 字节）超出 20 MB 上传上限。`);
+      err.code = 'GEMINI_WEB_MEDIA_TOO_LARGE';
+      throw err;
+    }
+    const mimeType = sniffMediaMime(buf, stored?.ref?.mediaType || block.attachment.mediaType || 'image/png');
+    if (!mimeType) {
+      const err = new Error(`不支持的图像格式：${block.attachment.mediaType || 'unknown'}。`);
+      err.code = 'GEMINI_WEB_INVALID_MEDIA';
+      throw err;
+    }
+    return {
+      kind: 'media',
+      data: buf,
+      mimeType,
+      filenameHint: block.attachment.name || block.attachment.filename || '',
+    };
+  }
+
+  // 2. Direct inline image / base64 / data URI (SDK callers & unit tests)
+  const inlineCandidate =
+    block.data ??
+    (typeof block.image_url === 'string' ? block.image_url : block.image_url?.url) ??
+    block.url ??
+    block.file_data ??
+    null;
+  if (inlineCandidate !== null && inlineCandidate !== undefined) {
+    const hint = String(block.mimeType || block.mediaType || block.mime_type || '').trim();
+    const decoded = decodeInlineMediaBuffer(inlineCandidate, hint);
+    if (decoded && decoded.buf.length > 0) {
+      if (decoded.buf.length > MAX_MEDIA_UPLOAD_BYTES) {
+        const err = new Error(`附件大小（${decoded.buf.length} 字节）超出 20 MB 上传上限。`);
+        err.code = 'GEMINI_WEB_MEDIA_TOO_LARGE';
+        throw err;
+      }
+      const mimeType = sniffMediaMime(decoded.buf, decoded.mimeHint, { allowPdf: true });
+      if (mimeType) {
+        return {
+          kind: 'media',
+          data: decoded.buf,
+          mimeType,
+          filenameHint: String(block.filename || block.name || '').trim(),
+        };
+      }
+    }
+  }
+
+  return { kind: 'placeholder', text: '[attachment]' };
+}
+
+function assemblePromptFromSections(sections, { toolBlock, lastWasToolError }) {
+  if (sections.length === 0) return '';
+  if (sections.length === 1 && sections[0].role === 'user') return sanitizeControlChars(sections[0].text);
+  if (sections.length <= 2 && sections[0].role === 'system' && sections[1].role === 'user') {
+    return sanitizeControlChars(`${sections[0].text}\n\n${sections[1].text}`);
+  }
+  const label = role => role.charAt(0).toUpperCase() + role.slice(1);
+  let built = `${sections.map(s => `[${label(s.role)}]\n${s.text}`).join('\n\n')}\n\nRespond to the last message as the assistant.`;
+  if (lastWasToolError) {
+    built += '\n\n[Note] The most recent tool call failed (see the [TOOL ERROR] result right above). Do not repeat it with identical arguments: fix the arguments or pick a different tool, then continue the task.';
+  }
+  if (toolBlock) {
+    built += '\n\n[Tool protocol reminder] When a tool is needed, answer with a single JSON object {"tool_calls":[{"name":"TOOL_NAME","arguments":{...}}]} and no surrounding text. After a tool result arrives, continue from it or give the final plain-text answer. If a tool result starts with [TOOL ERROR], review the arguments and adjust the call (for example, to list a directory call glob with "**/*", not "" or "/") or choose a different tool.';
+  }
+  return sanitizeControlChars(built);
+}
+
 export function buildPrompt(options) {
   const sections = [];
   const systemText = typeof options.system === 'string' ? options.system.trim() : '';
@@ -188,20 +332,129 @@ export function buildPrompt(options) {
     if (!isAssistant) lastWasToolError = false;
     sections.push({ role, text: role === 'system' ? sanitizeLcs(text) : text });
   }
-  if (sections.length === 0) return '';
-  if (sections.length === 1 && sections[0].role === 'user') return sanitizeControlChars(sections[0].text);
-  if (sections.length <= 2 && sections[0].role === 'system' && sections[1].role === 'user') {
-    return sanitizeControlChars(`${sections[0].text}\n\n${sections[1].text}`);
+  return assemblePromptFromSections(sections, { toolBlock, lastWasToolError });
+}
+
+export async function compilePromptWithMedia(options, { readImage = null, signal = null } = {}) {
+  const sections = [];
+  const systemText = typeof options.system === 'string' ? options.system.trim() : '';
+  const isAuxPurpose = typeof options.purpose === 'string' && options.purpose.length > 0;
+  const skipBinary = options.purpose === 'compaction';
+  const toolBlock = isAuxPurpose ? '' : renderTools(options.tools);
+  if (systemText || toolBlock) {
+    const parts = [];
+    if (systemText) parts.push(sanitizeLcs(systemText));
+    if (toolBlock) parts.push(toolBlock);
+    sections.push({ role: 'system', tokens: [{ kind: 'text', text: parts.join('\n\n') }] });
   }
-  const label = role => role.charAt(0).toUpperCase() + role.slice(1);
-  let built = `${sections.map(s => `[${label(s.role)}]\n${s.text}`).join('\n\n')}\n\nRespond to the last message as the assistant.`;
-  if (lastWasToolError) {
-    built += '\n\n[Note] The most recent tool call failed (see the [TOOL ERROR] result right above). Do not repeat it with identical arguments: fix the arguments or pick a different tool, then continue the task.';
+
+  const history = options.messages ?? [];
+  const toolNameByCallId = new Map();
+  for (const msg of history) {
+    if (msg?.role === 'assistant' && Array.isArray(msg.content)) {
+      for (const block of msg.content) {
+        if (block?.type === 'tool-call' && typeof block.id === 'string' && typeof block.name === 'string') {
+          toolNameByCallId.set(block.id, block.name);
+        }
+      }
+    }
   }
-  if (toolBlock) {
-    built += '\n\n[Tool protocol reminder] When a tool is needed, answer with a single JSON object {"tool_calls":[{"name":"TOOL_NAME","arguments":{...}}]} and no surrounding text. After a tool result arrives, continue from it or give the final plain-text answer. If a tool result starts with [TOOL ERROR], review the arguments and adjust the call (for example, to list a directory call glob with "**/*", not "" or "/") or choose a different tool.';
+
+  const discoveredMedia = []; // { slotObj, data, mimeType, filenameHint }
+  let lastWasToolError = false;
+
+  for (const message of history) {
+    signal?.throwIfAborted?.();
+    const isAssistant = message.role === 'assistant';
+    const msgTokens = [];
+    const toolCalls = [];
+
+    for (const block of message.content ?? []) {
+      if (block?.type === 'text' && typeof block.text === 'string') {
+        if (isAssistant && isPoisonedAssistantText(block.text)) continue;
+        if (block.text.trim()) msgTokens.push({ kind: 'text', text: block.text });
+      } else if (block?.type === 'tool-call' && typeof block.name === 'string') {
+        let parsedArgs = {};
+        if (typeof block.arguments === 'string' && block.arguments.trim()) {
+          try { parsedArgs = JSON.parse(block.arguments); } catch { parsedArgs = { _raw: block.arguments }; }
+        } else if (block.arguments && typeof block.arguments === 'object') {
+          parsedArgs = block.arguments;
+        }
+        toolCalls.push({ name: block.name, arguments: parsedArgs });
+      } else if (block?.type === 'image' || block?.type === 'file') {
+        const resolved = await resolveBlockMedia(block, { readImage, signal, skipBinary });
+        if (resolved?.kind === 'media') {
+          const slotObj = { kind: 'media-slot', text: '[attachment]' };
+          msgTokens.push(slotObj);
+          discoveredMedia.push({
+            slotObj,
+            data: resolved.data,
+            mimeType: resolved.mimeType,
+            filenameHint: resolved.filenameHint,
+          });
+        } else if (resolved?.kind === 'placeholder') {
+          msgTokens.push({ kind: 'text', text: resolved.text });
+        }
+      }
+    }
+
+    if (toolCalls.length > 0) {
+      msgTokens.push({ kind: 'text', text: JSON.stringify({ tool_calls: toolCalls }) });
+    }
+    if (msgTokens.length === 0) continue;
+
+    let role = message.role;
+    if (role === 'developer') role = 'system';
+    if (isAssistant) lastWasToolError = false;
+    if (role === 'tool') {
+      const callId = message.toolCallId ?? 'unknown';
+      const toolName = toolNameByCallId.get(callId);
+      role = toolName ? `tool result: ${toolName} (${callId})` : `tool result (${callId})`;
+      if (message.isError === true) lastWasToolError = true;
+      sections.push({ role, isToolError: message.isError === true, tokens: msgTokens });
+      continue;
+    }
+    if (!isAssistant) lastWasToolError = false;
+    sections.push({ role, isToolError: false, tokens: msgTokens });
   }
-  return sanitizeControlChars(built);
+
+  // Window active attachments to the newest MAX_ATTACHMENTS_PER_TURN (10) items
+  const cutoff = Math.max(0, discoveredMedia.length - MAX_ATTACHMENTS_PER_TURN);
+  for (let i = 0; i < cutoff; i++) {
+    discoveredMedia[i].slotObj.text = '[Earlier Image omitted due to 10-attachment per-turn limit]';
+  }
+  const activeSlice = discoveredMedia.slice(cutoff);
+  const mediaItems = activeSlice.map((m, idx) => {
+    const num = idx + 1;
+    const isPdf = m.mimeType === 'application/pdf';
+    const ext = extensionForMime(m.mimeType);
+    const baseDefault = `${isPdf ? 'document' : 'image'}_${num}${ext}`;
+    const filename = m.filenameHint
+      ? (m.filenameHint.includes('.') ? m.filenameHint : `${m.filenameHint}${ext}`)
+      : baseDefault;
+    const tagLabel = isPdf ? 'Attached Document' : 'Attached Image';
+    m.slotObj.text = `[${tagLabel} #${num}: ${filename}]`;
+    return {
+      data: m.data,
+      mimeType: m.mimeType,
+      filename,
+    };
+  });
+
+  const renderedSections = [];
+  for (const sec of sections) {
+    const joined = sec.tokens.map(t => t.text).join('\n').trim();
+    if (!joined) continue;
+    const finalText = sec.isToolError
+      ? `[TOOL ERROR] ${joined}`
+      : sec.role === 'system'
+        ? sanitizeLcs(joined)
+        : joined;
+    renderedSections.push({ role: sec.role, text: finalText });
+  }
+
+  const prompt = assemblePromptFromSections(renderedSections, { toolBlock, lastWasToolError });
+  return { prompt, mediaItems };
 }
 
 function estimateTokens(text) {
@@ -277,8 +530,22 @@ class GeminiWebAdapter {
     this.logger = logger;
     this.queue = Promise.resolve();
     this.stalledModes = sharedStalledModes;
+    this.attachmentStore = null;
     // Seam for tests: replaced with a fake driver to exercise retry/stall paths.
     this.runTurn = runGemini;
+  }
+
+  setAttachmentStore(store) {
+    this.attachmentStore = store ?? null;
+  }
+
+  async readImage(ref, signal) {
+    if (!this.attachmentStore || typeof this.attachmentStore.readImage !== 'function') {
+      const err = new Error('宿主附件服务不可用，无法读取图片字节（GEMINI_WEB_IMAGE_UNAVAILABLE）。');
+      err.code = 'GEMINI_WEB_IMAGE_UNAVAILABLE';
+      throw err;
+    }
+    return this.attachmentStore.readImage(ref, signal);
   }
 
   isModeCircuitOpen(mode) {
@@ -310,7 +577,13 @@ class GeminiWebAdapter {
   }
 
   imageRequestTarget(_provider, _model, image) {
-    return { width: image.width, height: image.height, maxImageBytes: image.bytes, imageTargetBytes: image.bytes };
+    const bytes = Number(image?.bytes) || TARGET_MAX_IMAGE_BYTES;
+    return {
+      width: image.width,
+      height: image.height,
+      maxImageBytes: TARGET_MAX_IMAGE_BYTES,
+      imageTargetBytes: Math.min(bytes, TARGET_MAX_IMAGE_BYTES),
+    };
   }
 
   async listModels(provider) {
@@ -319,7 +592,7 @@ class GeminiWebAdapter {
       id: entry.id,
       name: entry.name,
       description: entry.description,
-      inputModalities: ['text'],
+      inputModalities: ['text', 'image'],
       ...(entry.badge ? { badge: entry.badge } : {}),
     }));
   }
@@ -334,7 +607,7 @@ class GeminiWebAdapter {
       description: entry.description,
       context: { contextWindow: 190_000 },
       defaultMaxTokens: 65_536,
-      inputModalities: ['text'],
+      inputModalities: ['text', 'image'],
       reasoning: entry.mode === 'auto'
         ? undefined
         : { efforts: EFFORTS, defaultEffort: 'medium' },
@@ -385,25 +658,7 @@ class GeminiWebAdapter {
     const self = this;
     return (async function* () {
       const entry = MODE_BY_ID.get(options.model) ?? MODE_BY_ID.get(DEFAULT_MODEL);
-      const prompt = buildPrompt(options);
-      if (!prompt) {
-        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'EMPTY_PROMPT', message: 'No text to send to Gemini.' } } };
-        return;
-      }
       const baseThinking = entry.mode === 'auto' || !options.reasoningEffort ? null : String(options.reasoningEffort);
-      if (prompt.length > MAX_PROMPT_CHARS) {
-        yield {
-          type: 'finish',
-          reason: {
-            kind: 'error',
-            failure: {
-              code: 'GEMINI_WEB_PROMPT_TOO_LARGE',
-              message: `Gemini Web prompt is too large: ${prompt.length} chars (limit ${MAX_PROMPT_CHARS}). The Gemini web composer truncates huge prompts, so compact the conversation or start a new session.`,
-            },
-          },
-        };
-        return;
-      }
       const isAuxPurpose = typeof options.purpose === 'string' && options.purpose.length > 0;
 
       const abortFromParent = new AbortController();
@@ -423,6 +678,28 @@ class GeminiWebAdapter {
       let emittedText = '';
 
       try {
+        const { prompt, mediaItems } = await compilePromptWithMedia(options, {
+          readImage: (ref, sig) => self.readImage(ref, sig),
+          signal: abortFromParent.signal,
+        });
+        if (!prompt) {
+          yield { type: 'finish', reason: { kind: 'error', failure: { code: 'EMPTY_PROMPT', message: 'No text to send to Gemini.' } } };
+          return;
+        }
+        if (prompt.length > MAX_PROMPT_CHARS) {
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: {
+                code: 'GEMINI_WEB_PROMPT_TOO_LARGE',
+                message: `Gemini Web prompt is too large: ${prompt.length} chars (limit ${MAX_PROMPT_CHARS}). The Gemini web composer truncates huge prompts, so compact the conversation or start a new session.`,
+              },
+            },
+          };
+          return;
+        }
+
         let answer = '';
         let lastError;
         let answered = false;
@@ -481,6 +758,7 @@ class GeminiWebAdapter {
           // simultaneously without any browser overhead or Temp Chat collision!
           const turnPromise = self.runTurn({
             prompt: attemptPrompt,
+            mediaItems,
             timeoutMs: ATTEMPT_TIMEOUT_MS,
             firstTextTimeoutMs: firstOutputTimeoutMs,
             maxOutputChars: 2_000_000,
@@ -760,6 +1038,24 @@ class GeminiWebAdapter {
 
 export function apply(ctx) {
   const adapter = new GeminiWebAdapter(PROVIDER_ID, ctx.logger);
+  if (ctx.attachments) {
+    adapter.setAttachmentStore(ctx.attachments);
+  }
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['attachments'], scope => {
+      const store = scope.attachments;
+      adapter.setAttachmentStore(store);
+      try { ctx.emit?.('llm/models-updated', PROVIDER_ID); } catch { /* ignore */ }
+      try {
+        scope.effect?.(() => () => {
+          if (adapter.attachmentStore === store) {
+            adapter.setAttachmentStore(null);
+            try { ctx.emit?.('llm/models-updated', PROVIDER_ID); } catch { /* ignore */ }
+          }
+        });
+      } catch { /* ignore */ }
+    });
+  }
   const unregisterAdapter = ctx.llm.registerAdapter([PROVIDER_ID], adapter);
   try {
     ctx.effect(() => () => {

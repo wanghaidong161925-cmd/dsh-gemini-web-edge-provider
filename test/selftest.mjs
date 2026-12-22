@@ -31,6 +31,11 @@ import {
   computeSecFetchSite,
   buildBrowserHeaders,
   scheduleConversationDelete,
+  sniffMediaMime,
+  inferBg3FileType,
+  uploadScottyBlob,
+  uploadMediaAttachments,
+  clearScottyBlobCache,
 } from '../scripts/gemini-bg3.mjs';
 import {
   renderTools,
@@ -38,7 +43,7 @@ import {
   repairJsonSource,
   isBlockedToolName,
 } from '../scripts/tools.mjs';
-import { buildPrompt, apply as applyProvider } from '../index.js';
+import { buildPrompt, compilePromptWithMedia, apply as applyProvider } from '../index.js';
 
 let passed = 0;
 async function test(name, fn) {
@@ -581,7 +586,7 @@ await test('BG3 WIZ parser & Closure WebChannel length-prefixed UTF-8 frame pars
   assert.equal(step2.rest, '');
 });
 
-await test('BG3 model & feature routing: Carbon -> REMY (Ultra), Neon/Hydrogen -> chat (preserves thinking & client tools)', () => {
+await test('BG3 model & feature routing: /agent sessions route via REMY (preserving Neon/Carbon thinking), /app sessions fall back to chat', () => {
   const mockSession = {
     wiz: { agentSupported: true },
     availableModels: [
@@ -602,10 +607,15 @@ await test('BG3 model & feature routing: Carbon -> REMY (Ultra), Neon/Hydrogen -
 
   const neon = resolveBg3ModelAndFeature({ mode: 'neon', thinking: 'medium', hasTools: true, session: mockSession });
   assert.equal(neon.modeId, '797f3d0293f288ad');
-  assert.equal(neon.isAgentChat, false, 'Non-Ultra must stay in pure chat mode so thinking & client tools are not hijacked');
-  assert.equal(neon.featureEnum, '');
+  assert.equal(neon.isAgentChat, true);
+  assert.equal(neon.featureEnum, 'FEATURE_MODE_REMY');
   assert.equal(neon.thinkingEnum, 'THINKING_LEVEL_MEDIUM');
   assert.equal(neon.thinkingNum, 4);
+
+  const appOnlySession = { ...mockSession, wiz: { agentSupported: false } };
+  const neonChat = resolveBg3ModelAndFeature({ mode: 'neon', thinking: 'high', session: appOnlySession });
+  assert.equal(neonChat.isAgentChat, false);
+  assert.equal(neonChat.featureEnum, '');
 
   const auto = resolveBg3ModelAndFeature({ mode: 'auto', thinking: 'high', session: mockSession });
   assert.equal(auto.thinkingEnum, 'THINKING_LEVEL_UNSPECIFIED');
@@ -793,6 +803,136 @@ await test('v2.0.1 anti-risk hardening: UA/Sec-CH-UA alignment, BG3 concurrency/
   scheduleConversationDelete('c_rl_2', fakeSession, { delayMs: 15, minIntervalMs: 20, jitterMs: 0, executor: exec429 });
   await new Promise(r => setTimeout(r, 120));
   assert.deepEqual(rateLimitCalls, ['c_rl_1']);
+});
+
+await test('v2.1.0 multimodal: Scotty resumable upload, 6h SHA-256 blob cache, DSH attachments store & 10-image window', async () => {
+  clearScottyBlobCache();
+  // Minimal valid 1x1 PNG bytes
+  const png1x1 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+    'base64',
+  );
+  assert.equal(sniffMediaMime(png1x1), 'image/png');
+  assert.equal(sniffMediaMime(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), 'image/jpeg');
+  assert.equal(sniffMediaMime(Buffer.from('%PDF-1.7\n')), 'application/pdf');
+  assert.equal(inferBg3FileType('image/png', 'chart.png'), 'FILE_TYPE_IMAGE');
+  assert.equal(inferBg3FileType('application/pdf', 'doc.pdf'), 'FILE_TYPE_PDF');
+
+  // Verify two-step Scotty resumable upload + SHA-256 dedup cache
+  let scottyHttpCalls = 0;
+  const fakeScottyReq = async (url, opts) => {
+    scottyHttpCalls += 1;
+    if (opts.headers['X-Goog-Upload-Command'] === 'start') {
+      assert.equal(url, 'https://push.clients6.google.com/upload/');
+      assert.equal(opts.headers['Push-ID'], 'feeds/mcudyrk2a4khkz');
+      assert.equal(opts.headers['X-Tenant-Id'], 'bard-storage');
+      assert.equal(opts.headers['X-Goog-Upload-Header-Content-Type'], 'image/png');
+      return {
+        status: 200,
+        headers: { 'x-goog-upload-url': 'https://push.clients6.google.com/upload/?upload_id=up_123' },
+        body: '',
+      };
+    }
+    assert.equal(opts.headers['X-Goog-Upload-Command'], 'upload, finalize');
+    assert.equal(Buffer.isBuffer(opts.body), true);
+    assert.equal(opts.body.length, png1x1.length);
+    return {
+      status: 200,
+      headers: { 'x-goog-upload-status': 'final', 'x-goog-upload-header-blob-id': 'scotty_blob_abc999' },
+      body: '',
+    };
+  };
+
+  const session = {
+    cookies: { '__Secure-1PSID': 'psid_1', SAPISID: 'sap_1' },
+    wiz: { email: 'demo@example.com', gaiaId: '1001', locale: 'zh-CN', agentSupported: true },
+  };
+  const blob1 = await uploadScottyBlob({ data: png1x1, mimeType: 'image/png', session, requestFn: fakeScottyReq });
+  assert.equal(blob1, 'scotty_blob_abc999');
+  assert.equal(scottyHttpCalls, 2);
+
+  // Second upload of identical bytes for same account hits cache -> 0 extra HTTP requests!
+  const atts = await uploadMediaAttachments(
+    [{ data: png1x1, mimeType: 'image/png', filename: 'kline.png' }],
+    session,
+    { requestFn: fakeScottyReq },
+  );
+  assert.equal(scottyHttpCalls, 2);
+  assert.deepEqual(atts, [
+    {
+      name: 'kline.png',
+      blob: { fileType: 'FILE_TYPE_IMAGE', mimeType: 'image/png', blobId: 'scotty_blob_abc999' },
+    },
+  ]);
+
+  // Verify DSH adapter advertises ['text', 'image'] & resolves Cordis `attachments.readImage` + 10-image window
+  let registered = null;
+  const fakeCtx = {
+    logger: { info() {}, warn() {}, error() {} },
+    attachments: {
+      async readImage(ref) {
+        return { ref, data: new Uint8Array(png1x1) };
+      },
+    },
+    llm: {
+      registerAdapter(_p, adapter) {
+        registered = adapter;
+        return () => {};
+      },
+    },
+    effect() {},
+  };
+  applyProvider(fakeCtx);
+  const listed = await registered.listModels('gemini-web-edge');
+  assert.deepEqual(listed[0].inputModalities, ['text', 'image']);
+  const resolvedModel = await registered.resolveModel('gemini-web-edge', 'gemini-web-carbon');
+  assert.deepEqual(resolvedModel.inputModalities, ['text', 'image']);
+
+  // Build 12 image blocks + 1 offloaded historical image -> newest 10 kept, oldest 2 windowed out
+  const twelveImageBlocks = Array.from({ length: 12 }, (_, idx) => ({
+    type: 'image',
+    attachment: {
+      attachmentId: `att_${idx + 1}`,
+      mediaType: 'image/png',
+      bytes: png1x1.length,
+      name: `shot_${idx + 1}.png`,
+    },
+  }));
+  let capturedTurnOpts = null;
+  registered.runTurn = async opts => {
+    capturedTurnOpts = opts;
+    return 'Read all charts.';
+  };
+  await collectStream(
+    registered.stream({
+      provider: 'gemini-web-edge',
+      model: 'gemini-web-hydrogen',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'image', offloaded: true },
+            ...twelveImageBlocks,
+            { type: 'text', text: 'Analyze these charts' },
+          ],
+        },
+      ],
+    }),
+  );
+  assert.equal(capturedTurnOpts.mediaItems.length, 10);
+  assert.equal(capturedTurnOpts.mediaItems[0].filename, 'shot_3.png');
+  assert.equal(capturedTurnOpts.mediaItems[9].filename, 'shot_12.png');
+  assert.match(capturedTurnOpts.prompt, /\[此历史图像已由 DSH 卸载/);
+  assert.match(capturedTurnOpts.prompt, /\[Earlier Image omitted due to 10-attachment per-turn limit\]/);
+  assert.match(capturedTurnOpts.prompt, /\[Attached Image #1: shot_3\.png\]/);
+  assert.match(capturedTurnOpts.prompt, /\[Attached Image #10: shot_12\.png\]/);
+
+  // Image-only user message (no accompanying text) must not trigger EMPTY_PROMPT
+  const imgOnly = await compilePromptWithMedia({
+    messages: [{ role: 'user', content: [{ type: 'image', data: png1x1.toString('base64'), mimeType: 'image/png' }] }],
+  });
+  assert.equal(imgOnly.mediaItems.length, 1);
+  assert.equal(imgOnly.prompt, '[Attached Image #1: image_1.png]');
 });
 
 console.log(`=== ALL ${passed} SELF-TESTS PASSED ===`);
